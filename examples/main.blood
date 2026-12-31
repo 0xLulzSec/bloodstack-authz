@@ -1,10 +1,12 @@
 namespace bloodstack_authz
 
-// Runnable example: a tenant-scoped document policy loaded from
-// JSON, evaluated for an editor with MFA, then for the same editor
-// once the document is frozen, then for an admin of another tenant.
-// The deny rule wins in the second case, tenant isolation decides
-// the third, and every decision prints its full explanation.
+// Runnable example: a tenant-scoped document policy (version 3)
+// loaded from JSON, evaluated time-bound for an editor with MFA
+// (obligations discharged by name before the permit is acted on),
+// then for the same editor once the document is frozen, then for
+// an admin of another tenant. The deny rule wins in the second
+// case, tenant isolation decides the third, and every decision
+// prints its full explanation with policy version and expiry.
 
 priv fn example_request(frozen: bool) -> Request {
     let roles = Vec.new<str>()
@@ -37,7 +39,7 @@ priv fn example_request(frozen: bool) -> Request {
 }
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let text = "{\"name\":\"docs\",\"tenant_id\":\"tenant-a\",\"roles\":{\"admin\":[\"editor\"],\"editor\":[\"viewer\"]},\"rules\":[{\"id\":\"viewer-read\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"obligations\":[{\"kind\":\"log\",\"detail\":\"access\"}]},{\"id\":\"editor-write\",\"effect\":\"permit\",\"roles\":[\"editor\"],\"actions\":[\"doc:write\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.mfa\",\"op\":\"eq\",\"value\":true}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"write\"},{\"kind\":\"notify\",\"detail\":\"owner\"}]},{\"id\":\"frozen\",\"effect\":\"deny\",\"roles\":[\"*\"],\"actions\":[\"doc:write\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"resource.frozen\",\"op\":\"eq\",\"value\":true}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"denied-write\"}]}]}"
+    let text = "{\"name\":\"docs\",\"tenant_id\":\"tenant-a\",\"version\":3,\"roles\":{\"admin\":[\"editor\"],\"editor\":[\"viewer\"]},\"rules\":[{\"id\":\"viewer-read\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"obligations\":[{\"kind\":\"log\",\"detail\":\"access\"}]},{\"id\":\"editor-write\",\"effect\":\"permit\",\"roles\":[\"editor\"],\"actions\":[\"doc:write\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.mfa\",\"op\":\"eq\",\"value\":true}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"write\"},{\"kind\":\"notify\",\"detail\":\"owner\"}]},{\"id\":\"frozen\",\"effect\":\"deny\",\"roles\":[\"*\"],\"actions\":[\"doc:write\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"resource.frozen\",\"op\":\"eq\",\"value\":true}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"denied-write\"}]}]}"
     let parsed = parse_policy_json(text)
     if parsed is .Err(msg) {
         std.sys.Stdio.write_out("policy error: ${msg}\n")?
@@ -45,10 +47,25 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     let policy = match parsed { .Ok(p) => p, .Err(_) => Policy.new("empty", "tenant-a") }
 
-    std.sys.Stdio.write_out(policy.evaluate(example_request(false)).explain())?
+    // Time-bound decision: pending obligations gate is_permit, so
+    // discharge each by name (here: pretend the log write and the
+    // owner notification happened) and check the decision against
+    // the active policy at the moment of acting.
+    let now: i64 = 1700000000
+    let decision = policy.evaluate_at(
+        example_request(false), Evaluation.new("example-write", now, 60))
+    let logged = decision.discharge("log", "write")
+    let notified = decision.discharge("notify", "owner")
+    if !logged.is_empty() || !notified.is_empty()
+        || !decision.is_permit_for(policy, now) {
+        std.sys.Stdio.write_out("decision is not actionable\n")?
+        return
+    }
+    std.sys.Stdio.write_out(decision.explain())?
     std.sys.Stdio.write_out("\n")?
 
-    std.sys.Stdio.write_out(policy.evaluate(example_request(true)).explain())?
+    std.sys.Stdio.write_out(policy.evaluate_at(
+        example_request(true), Evaluation.new("example-frozen", now, 60)).explain())?
     std.sys.Stdio.write_out("\n")?
 
     // An admin of tenant-b against tenant-a's policy: denied by
@@ -73,5 +90,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         },
     }
     let request = Request.new(foreign, "doc:read", snapshot, ServerContext.new())
-    std.sys.Stdio.write_out(policy.evaluate(request).explain())?
+    std.sys.Stdio.write_out(policy.evaluate_at(
+        request, Evaluation.new("example-foreign", now, 60)).explain())?
 }

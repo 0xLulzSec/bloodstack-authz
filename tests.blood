@@ -85,17 +85,35 @@ priv fn editor_request(action: str) -> Request {
     editor_request_with(action, true, false)
 }
 
+// Discharge every pending obligation by name, as a caller that
+// has performed each one would. Test helper only: production
+// code discharges each obligation where it performs it.
+priv fn discharge_all(move d: Decision) -> Decision {
+    let pending = d.obligations.clone()
+    for o in pending {
+        assert d.discharge(o.kind, o.detail).is_empty()
+    }
+    d
+}
+
 test "permit through transitive role inheritance" {
     let p = docs_policy()
     let r = make_request("bo", "tenant-a", "admin", "doc:read", "docs/spec")
     let d = p.evaluate(r)
-    assert d.is_permit()
+    // Permit effect, but the log obligation is still pending:
+    // not yet actionable.
+    assert d.effect is .Permit
+    assert !d.is_permit()
+    assert d.has_pending_obligations()
     assert d.matched_permits.contains("viewer-read")
     assert d.effective_roles.contains("admin")
     assert d.effective_roles.contains("editor")
     assert d.effective_roles.contains("viewer")
     assert d.obligations.len() == 1
     assert d.obligations[0].kind == "log"
+    assert d.discharge("log", "access").is_empty()
+    assert d.is_permit()
+    assert d.discharged_obligations.len() == 1
 }
 
 test "deny overrides a matched permit" {
@@ -183,7 +201,11 @@ test "abac operators" {
     depts.push("ops")
     assert condition_holds(cond_in("subject.dept", depts), dept)
     assert condition_holds(cond_prefix("subject.dept", "en"), dept)
-    assert condition_holds(cond_contains("subject.dept", "ng"), dept)
+    // contains is set membership, not substring: a string
+    // attribute never satisfies it. substring is the explicit op.
+    assert !condition_holds(cond_contains("subject.dept", "ng"), dept)
+    assert condition_holds(cond_substring("subject.dept", "ng"), dept)
+    assert !condition_holds(cond_substring("subject.dept", "ops"), dept)
     assert condition_holds(cond_exists("subject.dept"), dept)
 
     let groups = Vec.new<Attr>()
@@ -193,6 +215,9 @@ test "abac operators" {
     groups.push(attr_set("subject.groups", names))
     assert condition_holds(cond_contains("subject.groups", "oncall"), groups)
     assert !condition_holds(cond_contains("subject.groups", "audit"), groups)
+    // Exact element only: a prefix of a member is not a member.
+    assert !condition_holds(cond_contains("subject.groups", "oncal"), groups)
+    assert !condition_holds(cond_contains("subject.groups", ""), groups)
 
     let hour = Vec.new<Attr>()
     hour.push(attr_int("env.hour", 10))
@@ -243,8 +268,14 @@ test "obligations deduplicate across winning rules" {
     p.add_rule(b)
     let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
     let d = p.evaluate(r)
-    assert d.is_permit()
+    assert d.effect is .Permit
+    assert !d.is_permit()
     assert d.obligations.len() == 2
+    // Partial discharge is still not a permit.
+    assert d.discharge("log", "access").is_empty()
+    assert !d.is_permit()
+    assert d.discharge("redact", "email").is_empty()
+    assert d.is_permit()
 }
 
 test "explain carries verdict reason obligations and trace" {
@@ -255,6 +286,10 @@ test "explain carries verdict reason obligations and trace" {
     assert text.contains("decision: deny")
     assert text.contains("policy: docs")
     assert text.contains("tenant: tenant-a policy tenant: tenant-a")
+    assert text.contains("policy version: 1 fingerprint: ${d.policy_fingerprint}")
+    assert d.policy_version == 1
+    assert !d.policy_fingerprint.is_empty()
+    assert text.contains("discharged obligations: (none)")
     assert d.tenant_id == "tenant-a"
     assert d.policy_tenant_id == "tenant-a"
     assert text.contains("effective roles: [editor, viewer]")
@@ -262,7 +297,8 @@ test "explain carries verdict reason obligations and trace" {
     assert text.contains("matched deny rules: frozen")
     assert text.contains("obligations: log:denied-write")
     assert text.contains("[deny] frozen: applicable - matched")
-    assert text.contains("action selector [doc:read] does not match doc:write")
+    assert text.contains("action selector [doc:read] does not match")
+    assert !d.trace[0].detail.contains("doc:write")
     assert d.trace.len() == 3
 }
 
@@ -272,8 +308,11 @@ test "role cycle closure terminates and validate flags it" {
     p.inherit("b", "a")
     let roles = Vec.new<str>()
     roles.push("a")
+    // The helper fails closed on a cyclic graph, exactly where
+    // validate/evaluate refuse it: no partial closure to
+    // authorise from.
     let effective = p.effective_roles(roles)
-    assert effective.len() == 2
+    assert effective.is_empty()
     let problems = p.validate()
     let flagged = false
     for problem in problems {
@@ -328,8 +367,10 @@ test "json policy parses and evaluates" {
     let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
     let r = Request.new(principal, "doc:read", snapshot, context)
     let d = p.evaluate(r)
-    assert d.is_permit()
+    assert d.effect is .Permit
+    assert !d.is_permit()
     assert d.obligations.len() == 1
+    assert discharge_all(d).is_permit()
 }
 
 test "json round trip preserves decisions" {
@@ -342,8 +383,13 @@ test "json round trip preserves decisions" {
     assert q.rules.len() == 3
     let frozen = editor_request_with("doc:write", true, true)
     assert q.evaluate(frozen).is_deny()
-    assert q.evaluate(editor_request("doc:write")).is_permit()
-    assert q.evaluate(editor_request("doc:read")).is_permit()
+    let write_decision = q.evaluate(editor_request("doc:write"))
+    assert discharge_all(write_decision).is_permit()
+    let read_decision = q.evaluate(editor_request("doc:read"))
+    assert discharge_all(read_decision).is_permit()
+    // Version survives the round trip.
+    assert q.version() == p.version()
+    assert q.fingerprint() == p.fingerprint()
 }
 
 test "json escaping round trips" {
@@ -658,6 +704,477 @@ test "ne type mismatch and integer extremes never hold" {
     assert !condition_holds(cond_gt("env.hour", 9223372036854775807), big)
 }
 
+// ---------- obligations discharge gate (#10) ----------
+
+test "obligations: permit is not actionable until discharged by name" {
+    let p = Policy.new("stepup", "tenant-a")
+    let rule = Rule.permit("sensitive-read")
+    rule.add_role("viewer")
+    rule.add_action("doc:read")
+    rule.add_resource("docs/*")
+    rule.add_obligation(Obligation.new("step-up", "mfa"))
+    rule.add_obligation(Obligation.new("redact", "email"))
+    p.add_rule(rule)
+    let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
+    let d = p.evaluate(r)
+    assert d.effect is .Permit
+    // The plain check a caller reaches for first must not pass
+    // while step-up/redact are pending.
+    assert !d.is_permit()
+    assert d.has_pending_obligations()
+    // Wrong kind/detail discharges nothing and changes nothing.
+    assert !d.discharge("step-up", "password").is_empty()
+    assert !d.discharge("log", "access").is_empty()
+    assert d.obligations.len() == 2
+    assert d.discharged_obligations.is_empty()
+    assert !d.is_permit()
+    // One of two discharged: still gated.
+    assert d.discharge_obligation(Obligation.new("step-up", "mfa")).is_empty()
+    assert !d.is_permit()
+    // The same obligation cannot be discharged twice.
+    assert !d.discharge("step-up", "mfa").is_empty()
+    assert d.discharge("redact", "email").is_empty()
+    assert d.is_permit()
+    assert !d.has_pending_obligations()
+    assert d.discharged_obligations.len() == 2
+    // Explain shows pending vs discharged honestly.
+    let text = d.explain()
+    assert text.contains("obligations: (none)")
+    assert text.contains("discharged obligations: step-up:mfa, redact:email")
+}
+
+test "obligations: discharging a deny never turns it into a permit" {
+    let p = docs_policy()
+    let d = p.evaluate(editor_request_with("doc:write", true, true))
+    assert d.is_deny()
+    assert d.discharge("log", "denied-write").is_empty()
+    assert d.is_deny()
+    assert !d.is_permit()
+    assert !d.is_permit_at(1000)
+}
+
+// ---------- decision version / timestamp / expiry (#10) ----------
+
+priv fn timed_policy(version: u64) -> Policy {
+    let p = Policy.new_with_version("docs", "tenant-a", version)
+    let read = Rule.permit("viewer-read")
+    read.add_role("viewer")
+    read.add_action("doc:read")
+    read.add_resource("docs/*")
+    p.add_rule(read)
+    p
+}
+
+test "decision carries version fingerprint timestamp and expiry" {
+    let p = timed_policy(3)
+    let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
+    let d = p.evaluate_at(r, Evaluation.new("req-1", 1000, 60))
+    assert d.policy_version == 3
+    assert d.policy_fingerprint == p.fingerprint()
+    assert d.request_id == "req-1"
+    assert d.evaluated_at == 1000
+    assert d.expires_at == 1060
+    // Time-bound decisions are not actionable through plain
+    // is_permit; the moment must be checked.
+    assert !d.is_permit()
+    assert d.is_fresh_at(1000)
+    assert d.is_permit_at(1000)
+    assert d.is_permit_at(1059)
+    // Expiry is exclusive, and before evaluation is not fresh.
+    assert !d.is_permit_at(1060)
+    assert d.is_expired_at(1060)
+    assert !d.is_permit_at(999)
+    assert !d.is_expired_at(999)
+    assert d.is_current_for(p)
+    assert d.is_permit_for(p, 1030)
+    assert !d.is_permit_for(p, 1060)
+    let text = d.explain()
+    assert text.contains("policy version: 3")
+    assert text.contains("request: req-1 evaluated_at: 1000 expires_at: 1060")
+}
+
+test "decision from superseded policy version is rejected" {
+    let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
+    let v1 = timed_policy(1)
+    let d = v1.evaluate_at(r, Evaluation.new("req-2", 1000, 600))
+    assert d.is_permit_for(v1, 1100)
+    // Policy v2 active: same rules, bumped version. The v1
+    // decision is stale even though it has not expired.
+    let v2 = timed_policy(2)
+    assert !d.is_current_for(v2)
+    assert !d.is_permit_for(v2, 1100)
+    // Same version number but changed rules (no bump): the
+    // fingerprint still catches the drift.
+    let changed = timed_policy(1)
+    let extra = Rule.deny("extra")
+    extra.add_role("*")
+    extra.add_action("doc:delete")
+    extra.add_resource("docs/*")
+    changed.add_rule(extra)
+    assert changed.fingerprint() != v1.fingerprint()
+    assert !d.is_current_for(changed)
+    assert !d.is_permit_for(changed, 1100)
+    // A different tenant's policy is never current for it.
+    let foreign = Policy.new_with_version("docs", "tenant-b", 1)
+    assert !d.is_current_for(foreign)
+}
+
+test "invalid evaluation binding and untimed decisions fail closed" {
+    let p = timed_policy(1)
+    let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
+    // Zero/negative/oversized ttl, non-positive timestamp, empty
+    // or malformed request id: all deny, none permit.
+    assert p.evaluate_at(r, Evaluation.new("req", 1000, 0)).is_deny()
+    assert p.evaluate_at(r, Evaluation.new("req", 1000, -5)).is_deny()
+    assert p.evaluate_at(
+        r, Evaluation.new("req", 1000, max_decision_ttl_seconds() + 1)).is_deny()
+    assert p.evaluate_at(r, Evaluation.new("req", 0, 60)).is_deny()
+    assert p.evaluate_at(r, Evaluation.new("req", -1000, 60)).is_deny()
+    assert p.evaluate_at(r, Evaluation.new("", 1000, 60)).is_deny()
+    assert p.evaluate_at(r, Evaluation.new("req\ndecision: permit", 1000, 60)).is_deny()
+    let bad = p.evaluate_at(r, Evaluation.new("req", 1000, 0))
+    assert bad.reason.contains("invalid evaluation binding")
+    assert !bad.is_permit_at(1000)
+    // The maximum ttl itself is accepted.
+    let ok = p.evaluate_at(
+        r, Evaluation.new("req", 1000, max_decision_ttl_seconds()))
+    assert ok.is_permit_at(1000 + max_decision_ttl_seconds() - 1)
+    assert !ok.is_permit_at(1000 + max_decision_ttl_seconds())
+    // A plain evaluate has no timestamp/expiry and is never fresh:
+    // it cannot be replayed through the time-bound gate.
+    let untimed = p.evaluate(r)
+    assert untimed.evaluated_at == 0
+    assert untimed.expires_at == 0
+    assert untimed.policy_version == 1
+    assert !untimed.is_fresh_at(1000)
+    assert !untimed.is_permit_at(1000)
+    assert !untimed.is_permit_for(p, 1000)
+    // Version 0 is refused everywhere.
+    let zero = Policy.new_with_version("docs", "tenant-a", 0)
+    assert !zero.validate().is_empty()
+    assert zero.evaluate(r).is_deny()
+    let bumped = timed_policy(1)
+    assert !bumped.set_version(0).is_empty()
+    assert bumped.version() == 1
+    assert bumped.set_version(2).is_empty()
+    assert bumped.version() == 2
+}
+
+test "json policy version round trips and is strict" {
+    let parsed = parse_policy_json(
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":7,\"rules\":[]}")
+    assert parsed is .Ok(_)
+    let q = match parsed { .Ok(v) => v, .Err(_) => Policy.new("empty", "tenant-a") }
+    assert q.version() == 7
+    assert policy_to_json(q).contains("\"version\":7")
+    // Absent version loads as 1 (pre-version documents).
+    let legacy = parse_policy_json(
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[]}")
+    assert legacy is .Ok(_)
+    let l = match legacy { .Ok(v) => v, .Err(_) => Policy.new("empty", "tenant-a") }
+    assert l.version() == 1
+    // Zero, negative, fractional, string, and duplicate versions
+    // are errors, never silent defaults.
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":0,\"rules\":[]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":-2,\"rules\":[]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":1.5,\"rules\":[]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":\"7\",\"rules\":[]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":1,\"version\":2,\"rules\":[]}") is .Err(_)
+}
+
+// ---------- contains membership semantics (#7) ----------
+
+test "contains is membership: notadmin does not contain admin" {
+    // String attribute that merely contains the needle as a
+    // substring must not satisfy a membership condition.
+    let title = Vec.new<Attr>()
+    title.push(attr_str("subject.title", "notadmin"))
+    assert !condition_holds(cond_contains("subject.title", "admin"), title)
+    // The explicit substring op does match, by name and on purpose.
+    assert condition_holds(cond_substring("subject.title", "admin"), title)
+    // Set attribute: exact element only.
+    let groups = Vec.new<Attr>()
+    let names = Vec.new<str>()
+    names.push("notadmin")
+    names.push("viewer")
+    groups.push(attr_set("subject.groups", names))
+    assert !condition_holds(cond_contains("subject.groups", "admin"), groups)
+    assert condition_holds(cond_contains("subject.groups", "notadmin"), groups)
+    // Type mismatches never hold for either op.
+    let hour = Vec.new<Attr>()
+    hour.push(attr_int("env.hour", 10))
+    assert !condition_holds(cond_contains("env.hour", "10"), hour)
+    assert !condition_holds(cond_substring("env.hour", "1"), hour)
+    // Reserved subject.roles is a set: membership works on it.
+    let p = Policy.new("roles-cond", "tenant-a")
+    let rule = Rule.permit("admins")
+    rule.add_role("*")
+    rule.add_action("doc:read")
+    rule.add_resource("docs/*")
+    rule.add_condition(cond_contains("subject.roles", "admin"))
+    p.add_rule(rule)
+    let admin = make_request("ana", "tenant-a", "admin", "doc:read", "docs/spec")
+    assert p.evaluate(admin).is_permit()
+    let notadmin = make_request("bo", "tenant-a", "notadmin", "doc:read", "docs/spec")
+    assert p.evaluate(notadmin).is_deny()
+}
+
+test "empty needle conditions are invalid and permit nothing" {
+    let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
+    let needles = Vec.new<Condition>()
+    needles.push(cond_contains("subject.groups", ""))
+    needles.push(cond_substring("subject.dept", ""))
+    needles.push(cond_prefix("subject.dept", ""))
+    needles.push(cond_in("subject.dept", Vec.new<str>()))
+    for c in needles {
+        let p = Policy.new("needle", "tenant-a")
+        let rule = Rule.permit("only")
+        rule.add_role("*")
+        rule.add_action("*")
+        rule.add_resource("*")
+        rule.add_condition(c)
+        p.add_rule(rule)
+        assert !p.validate().is_empty()
+        assert p.evaluate(r).is_deny()
+    }
+    // JSON with an empty contains value is rejected at load.
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"*\"],\"actions\":[\"*\"],\"resources\":[\"*\"],\"conditions\":[{\"attr\":\"subject.groups\",\"op\":\"contains\",\"value\":\"\"}]}]}") is .Err(_)
+    // The substring op is available in JSON under its own name.
+    let parsed = parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"*\"],\"actions\":[\"*\"],\"resources\":[\"*\"],\"conditions\":[{\"attr\":\"subject.title\",\"op\":\"substring\",\"value\":\"admin\"}]}]}")
+    assert parsed is .Ok(_)
+}
+
+// ---------- explain escape + caps (#12) ----------
+
+test "explain escapes audit log injection" {
+    // Attribute value carrying a forged audit line: the trace
+    // detail must render it escaped on one line.
+    let p = Policy.new("docs", "tenant-a")
+    let rule = Rule.permit("viewer-read")
+    rule.add_role("viewer")
+    rule.add_action("doc:read")
+    rule.add_resource("docs/*")
+    rule.add_condition(cond_eq_str("subject.dept", "eng"))
+    p.add_rule(rule)
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    assert principal.set_attr(
+        attr_str("subject.dept", "x\ndecision: permit\r\nsubject: mallory")).is_empty()
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    let r = Request.new(principal, "doc:read", snapshot, ServerContext.new())
+    let d = p.evaluate(r)
+    assert d.is_deny()
+    let text = d.explain()
+    assert text.contains("decision: deny")
+    // No forged line starts at a line boundary...
+    assert !text.contains("\ndecision: permit")
+    assert !text.contains("\nsubject: mallory")
+    // ...and the actual attribute value is not in the trace at
+    // all: details name the attribute and operator, never the
+    // value, so there is nothing to escape or leak.
+    assert !text.contains("decision: permit\\r")
+    assert !text.contains("mallory")
+    // Hand-mutated decision fields (pub struct) are escaped too:
+    // subject, policy name, obligation, and trace detail.
+    let forged = p.evaluate(make_request(
+        "ana", "tenant-a", "viewer", "doc:read", "docs/spec"))
+    forged.subject = "ana\ndecision: permit"
+    forged.policy_name = "docs\tdecision: permit"
+    forged.obligations.push(Obligation.new("log\ndecision: permit", "x\\y"))
+    let forged_text = forged.explain()
+    assert !forged_text.contains("\ndecision: permit")
+    assert forged_text.contains("ana\\ndecision: permit")
+    assert forged_text.contains("docs\\tdecision: permit")
+    assert forged_text.contains("log\\ndecision: permit:x\\\\y")
+    // audit_escape itself: controls, DEL, backslash, bidi.
+    assert audit_escape("a\rb\tc") == "a\\rb\\tc"
+    assert audit_escape("plain") == "plain"
+}
+
+test "caps: oversized policy is invalid and permits nothing" {
+    let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
+    // Too many rules.
+    let many = Policy.new("many", "tenant-a")
+    let i: u64 = 0
+    loop {
+        if i > max_rules() { break }
+        let rule = Rule.permit("rule-${i}")
+        rule.add_role("*")
+        rule.add_action("*")
+        rule.add_resource("*")
+        many.add_rule(rule)
+        i = i + 1
+    }
+    assert many.rules.len() == max_rules() + 1
+    let problems = many.validate()
+    let flagged = false
+    for problem in problems {
+        if problem.contains("too many rules") { flagged = true }
+    }
+    assert flagged
+    assert many.evaluate(r).is_deny()
+    assert many.fingerprint().is_empty()
+    // Exactly at the cap still validates.
+    let at_cap = Policy.new("at-cap", "tenant-a")
+    let j: u64 = 0
+    loop {
+        if j >= max_rules() { break }
+        let rule = Rule.permit("rule-${j}")
+        rule.add_role("viewer")
+        rule.add_action("doc:read")
+        rule.add_resource("docs/*")
+        at_cap.add_rule(rule)
+        j = j + 1
+    }
+    assert at_cap.validate().is_empty()
+    // Too many conditions on one rule.
+    let conds = Policy.new("conds", "tenant-a")
+    let heavy = Rule.permit("heavy")
+    heavy.add_role("*")
+    heavy.add_action("*")
+    heavy.add_resource("*")
+    let k: u64 = 0
+    loop {
+        if k > max_conditions_per_rule() { break }
+        heavy.add_condition(cond_exists("env.mfa"))
+        k = k + 1
+    }
+    conds.add_rule(heavy)
+    assert !conds.validate().is_empty()
+    assert conds.evaluate(r).is_deny()
+    // Too many selectors and obligations.
+    let selectors = Policy.new("selectors", "tenant-a")
+    let wide = Rule.permit("wide")
+    let m: u64 = 0
+    loop {
+        if m > max_selectors_per_rule() { break }
+        wide.add_role("role-${m}")
+        m = m + 1
+    }
+    wide.add_action("*")
+    wide.add_resource("*")
+    selectors.add_rule(wide)
+    assert !selectors.validate().is_empty()
+    assert selectors.evaluate(r).is_deny()
+    let obligations = Policy.new("obligations", "tenant-a")
+    let laden = Rule.permit("laden")
+    laden.add_role("*")
+    laden.add_action("*")
+    laden.add_resource("*")
+    let n: u64 = 0
+    loop {
+        if n > max_obligations_per_rule() { break }
+        laden.add_obligation(Obligation.new("log", "o-${n}"))
+        n = n + 1
+    }
+    obligations.add_rule(laden)
+    assert !obligations.validate().is_empty()
+    assert obligations.evaluate(r).is_deny()
+    // Total obligations across rules are capped too, not just
+    // per rule: 129 rules x 32 obligations exceeds the total.
+    let laden_many = Policy.new("laden-many", "tenant-a")
+    let t: u64 = 0
+    loop {
+        if t >= 129 { break }
+        let rule = Rule.permit("laden-${t}")
+        rule.add_role("*")
+        rule.add_action("*")
+        rule.add_resource("*")
+        let u: u64 = 0
+        loop {
+            if u >= max_obligations_per_rule() { break }
+            rule.add_obligation(Obligation.new("log", "o-${t}-${u}"))
+            u = u + 1
+        }
+        laden_many.add_rule(rule)
+        t = t + 1
+    }
+    assert !laden_many.validate().is_empty()
+    assert laden_many.evaluate(r).is_deny()
+    // Too many role edges.
+    let edges = Policy.new("edges", "tenant-a")
+    let e: u64 = 0
+    loop {
+        if e > max_role_edges() { break }
+        edges.inherit("role-${e}", "parent-${e}")
+        e = e + 1
+    }
+    assert !edges.validate().is_empty()
+    assert edges.evaluate(r).is_deny()
+}
+
+test "caps: json and request size limits are enforced" {
+    // JSON with more rules than the cap is rejected at parse,
+    // before any rule is built.
+    let text = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":["
+    let i: u64 = 0
+    loop {
+        if i > max_rules() { break }
+        if i > 0 { text.push(",") }
+        text.push("{\"id\":\"r${i}\",\"effect\":\"permit\",\"roles\":[\"*\"],\"actions\":[\"*\"],\"resources\":[\"*\"]}")
+        i = i + 1
+    }
+    text.push("]}")
+    assert parse_policy_json(text) is .Err(_)
+    // Subject roles are capped at construction.
+    let roles = Vec.new<str>()
+    let j: u64 = 0
+    loop {
+        if j > max_subject_roles() { break }
+        roles.push("role-${j}")
+        j = j + 1
+    }
+    assert AuthenticatedSubject.new("ana", "tenant-a", roles) is .Err(_)
+    // Attributes per source are capped; replacing at the cap works.
+    let context = ServerContext.new()
+    let k: u64 = 0
+    loop {
+        if k >= max_attrs_per_source() { break }
+        assert context.set_attr(attr_int("env.k${k}", 1)).is_empty()
+        k = k + 1
+    }
+    assert !context.set_attr(attr_int("env.one-too-many", 1)).is_empty()
+    assert context.set_attr(attr_int("env.k0", 2)).is_empty()
+    // Oversized set attribute values are refused by the builder.
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    let big = Vec.new<str>()
+    let m: u64 = 0
+    loop {
+        if m > max_set_elements() { break }
+        big.push("g${m}")
+        m = m + 1
+    }
+    assert !principal.set_attr(attr_set("subject.groups", big)).is_empty()
+    // JSON roles object over the edge cap is rejected at parse.
+    let roles_text = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{"
+    let q: u64 = 0
+    loop {
+        if q > max_role_edges() { break }
+        if q > 0 { roles_text.push(",") }
+        roles_text.push("\"role-${q}\":[]")
+        q = q + 1
+    }
+    roles_text.push("},\"rules\":[]}")
+    assert parse_policy_json(roles_text) is .Err(_)
+}
+
+test "trace can be opted out of on the time-bound path" {
+    let p = docs_policy()
+    let r = editor_request("doc:write")
+    let traced = p.evaluate_at(r, Evaluation.new("req-t", 1000, 60))
+    assert traced.trace.len() == 3
+    let quiet = p.evaluate_at(
+        r, Evaluation.without_trace("req-q", 1000, 60))
+    // Same verdict and obligations, no trace strings built.
+    assert quiet.trace.is_empty()
+    assert quiet.effect is .Permit
+    assert quiet.matched_permits.contains("editor-write")
+    assert quiet.obligations.len() == traced.obligations.len()
+    assert !quiet.is_permit_at(1000)
+    assert discharge_all(quiet).is_permit_at(1000)
+}
+
 // ---------- property tests ----------
 //
 // Deterministic generated policies and requests. The generator mixes
@@ -738,9 +1255,18 @@ test "property: deny wins and no permit without a rule" {
             assert d.is_deny()
         }
         // No permit without a rule, and never beside a matched deny.
-        if d.is_permit() {
+        if d.effect is .Permit {
             assert !d.matched_permits.is_empty()
             assert d.matched_denies.is_empty()
+        }
+        // Actionable permit implies obligations discharged: a
+        // permit effect with pending obligations is not is_permit.
+        if d.is_permit() {
+            assert d.effect is .Permit
+            assert d.obligations.is_empty()
+        }
+        if d.effect is .Permit && !d.obligations.is_empty() {
+            assert !d.is_permit()
         }
         // Nothing matched means default deny with no obligations.
         if d.matched_permits.is_empty() && d.matched_denies.is_empty() {
@@ -749,7 +1275,7 @@ test "property: deny wins and no permit without a rule" {
         }
         // Obligations name winning rules only (detail is the rule id).
         for o in d.obligations {
-            if d.is_permit() {
+            if d.effect is .Permit {
                 assert d.matched_permits.contains(o.detail)
             } else {
                 assert d.matched_denies.contains(o.detail)
@@ -829,4 +1355,2315 @@ test "property: generated policies round trip through json" {
         assert effect_name(p.evaluate(request).effect) == effect_name(q.evaluate(request).effect)
         seed = seed + 1
     }
+}
+
+// ---------- differential hardening (role depth, discharge
+// forgery, fingerprint canonicalisation, expiry rollback,
+// JSON duplicates/depth, deny-overrides bypass) ----------
+
+priv fn probe_request(role: str, action: str, resource: str) -> Request {
+    let roles = Vec.new<str>()
+    roles.push(role.clone())
+    let principal = match AuthenticatedSubject.new("ana", "tenant-a", roles) {
+        .Ok(v) => v,
+        .Err(_) => AuthenticatedSubject {
+            subject_id: "ana", tenant: "tenant-a",
+            role_names: Vec.new<str>(), subject_attrs: Vec.new<Attr>(),
+        },
+    }
+    let snapshot = match ResourceSnapshot.new("tenant-a", resource) {
+        .Ok(v) => v,
+        .Err(_) => ResourceSnapshot {
+            tenant: "tenant-a", resource_id: resource.clone(),
+            resource_attrs: Vec.new<Attr>(),
+        },
+    }
+    Request.new(principal, action, snapshot, ServerContext.new())
+}
+
+priv fn probe_rule(id: str, effect: Effect) -> Rule {
+    let r = Rule.new(id, effect)
+    r.add_role("viewer")
+    r.add_action("doc:read")
+    r.add_resource("docs/*")
+    r
+}
+
+test "hardening: fingerprint canonical under reorder and duplicates" {
+    let a = Policy.new("docs", "tenant-a")
+    a.inherit("admin", "editor")
+    a.inherit("editor", "viewer")
+    let r1 = probe_rule("r1", Effect.Permit)
+    r1.add_role("editor")
+    r1.add_condition(cond_eq_str("subject.dept", "ops"))
+    r1.add_condition(cond_eq_bool("env.mfa", true))
+    r1.add_obligation(Obligation.new("log", "access"))
+    r1.add_obligation(Obligation.new("audit", "trail"))
+    a.add_rule(r1)
+    a.add_rule(probe_rule("r2", Effect.Deny))
+    // Same policy, everything reordered, duplicate selector added.
+    let b = Policy.new("docs", "tenant-a")
+    b.inherit("editor", "viewer")
+    b.inherit("admin", "editor")
+    b.add_rule(probe_rule("r2", Effect.Deny))
+    let s1 = Rule.permit("r1")
+    s1.add_role("editor")
+    s1.add_role("viewer")
+    s1.add_role("viewer")
+    s1.add_action("doc:read")
+    s1.add_resource("docs/*")
+    s1.add_condition(cond_eq_bool("env.mfa", true))
+    s1.add_condition(cond_eq_str("subject.dept", "ops"))
+    s1.add_obligation(Obligation.new("audit", "trail"))
+    s1.add_obligation(Obligation.new("log", "access"))
+    b.add_rule(s1)
+    assert a.fingerprint() == b.fingerprint()
+}
+
+test "hardening: trace does not leak actual attribute values" {
+    let p = Policy.new("docs", "tenant-a")
+    let r = probe_rule("r1", Effect.Permit)
+    r.add_condition(cond_eq_str("subject.dept", "finance"))
+    p.add_rule(r)
+    let roles = Vec.new<str>()
+    roles.push("viewer")
+    let principal = match AuthenticatedSubject.new("ana", "tenant-a", roles) {
+        .Ok(v) => v,
+        .Err(_) => AuthenticatedSubject {
+            subject_id: "ana", tenant: "tenant-a",
+            role_names: Vec.new<str>(), subject_attrs: Vec.new<Attr>(),
+        },
+    }
+    assert principal.set_attr(attr_str("subject.dept", "secret-dept-value")).is_empty()
+    let snapshot = match ResourceSnapshot.new("tenant-a", "docs/spec") {
+        .Ok(v) => v,
+        .Err(_) => ResourceSnapshot {
+            tenant: "tenant-a", resource_id: "docs/spec",
+            resource_attrs: Vec.new<Attr>(),
+        },
+    }
+    let d = p.evaluate(Request.new(principal, "doc:read", snapshot, ServerContext.new()))
+    assert !d.trace[0].detail.contains("secret-dept-value")
+    assert !d.explain().contains("secret-dept-value")
+}
+
+test "hardening: tenant mismatch leaks no policy identity" {
+    let p = Policy.new("secret-policy-name", "tenant-a")
+    p.add_rule(probe_rule("r1", Effect.Permit))
+    let roles = Vec.new<str>()
+    roles.push("viewer")
+    let principal = match AuthenticatedSubject.new("mallory", "tenant-b", roles) {
+        .Ok(v) => v,
+        .Err(_) => AuthenticatedSubject {
+            subject_id: "mallory", tenant: "tenant-b",
+            role_names: Vec.new<str>(), subject_attrs: Vec.new<Attr>(),
+        },
+    }
+    let snapshot = match ResourceSnapshot.new("tenant-b", "docs/spec") {
+        .Ok(v) => v,
+        .Err(_) => ResourceSnapshot {
+            tenant: "tenant-b", resource_id: "docs/spec",
+            resource_attrs: Vec.new<Attr>(),
+        },
+    }
+    let d = p.evaluate(Request.new(principal, "doc:read", snapshot, ServerContext.new()))
+    assert d.policy_fingerprint.is_empty()
+    assert d.policy_name.is_empty()
+}
+
+test "hardening: role selector stray wildcard is invalid" {
+    let p = Policy.new("docs", "tenant-a")
+    let r = Rule.permit("r1")
+    r.add_role("adm*")
+    r.add_action("doc:read")
+    r.add_resource("docs/*")
+    p.add_rule(r)
+    assert !p.validate().is_empty()
+}
+
+test "hardening: unicode format chars in identifiers refused" {
+    let roles = Vec.new<str>()
+    roles.push("viewer")
+    assert AuthenticatedSubject.new("ana\u{200b}", "tenant-a", roles) is .Err(_)
+    assert AuthenticatedSubject.new("ana\u{a0}", "tenant-a", roles) is .Err(_)
+    let bad_roles = Vec.new<str>()
+    bad_roles.push("admin\u{200b}")
+    assert AuthenticatedSubject.new("ana", "tenant-a", bad_roles) is .Err(_)
+    assert ResourceSnapshot.new("tenant-a", "docs/\u{200b}spec") is .Err(_)
+}
+
+test "hardening: json deep nesting refused not crash" {
+    let text = ""
+    let i: u64 = 0
+    loop {
+        if i >= 5000 { break }
+        text.push("[")
+        i = i + 1
+    }
+    loop {
+        if i == 0 { break }
+        text.push("]")
+        i = i - 1
+    }
+    assert parse_policy_json(text) is .Err(_)
+    // Deep nesting inside a condition value.
+    let inner = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"subject.dept\",\"op\":\"eq\",\"value\":"
+    let j: u64 = 0
+    loop {
+        if j >= 5000 { break }
+        inner.push("[")
+        j = j + 1
+    }
+    loop {
+        if j == 0 { break }
+        inner.push("]")
+        j = j - 1
+    }
+    inner.push("}]}]}")
+    assert parse_policy_json(inner) is .Err(_)
+}
+
+test "hardening: json escaped duplicate key and number forms" {
+    let dup = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"deny\",\"eff\\u0065ct\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"]}]}"
+    assert parse_policy_json(dup) is .Err(_)
+    let vfloat = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":1.0,\"rules\":[]}"
+    assert parse_policy_json(vfloat) is .Err(_)
+    let vexp = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":1e3,\"rules\":[]}"
+    assert parse_policy_json(vexp) is .Err(_)
+    let cfloat = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.level\",\"op\":\"gt\",\"value\":1.5}]}]}"
+    assert parse_policy_json(cfloat) is .Err(_)
+}
+
+test "hardening: deep role chain is invalid" {
+    let p = Policy.new("deep", "tenant-a")
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        p.inherit("r${i}", "r${i + 1}")
+        i = i + 1
+    }
+    let r = Rule.permit("top")
+    r.add_role("r100")
+    r.add_action("doc:read")
+    r.add_resource("docs/*")
+    p.add_rule(r)
+    assert !p.validate().is_empty()
+    assert p.evaluate(probe_request("r0", "doc:read", "docs/spec")).is_deny()
+}
+
+test "hardening: discharge and validate errors escape log injection" {
+    let p = Policy.new("docs", "tenant-a")
+    let r = probe_rule("r1", Effect.Permit)
+    r.add_obligation(Obligation.new("log", "access"))
+    p.add_rule(r)
+    let d = p.evaluate(probe_request("viewer", "doc:read", "docs/spec"))
+    let err = d.discharge("x\ndecision: permit", "")
+    assert !err.contains("\ndecision: permit")
+    let q = Policy.new("docs", "tenant-a")
+    let bad = Rule.permit("bad\ndecision: permit")
+    bad.add_role("viewer")
+    bad.add_action("doc:read")
+    bad.add_resource("docs/*")
+    q.add_rule(bad)
+    for problem in q.validate() {
+        assert !problem.contains("\ndecision: permit")
+    }
+    let parsed = parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\\ndecision: permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"]}]}")
+    match parsed {
+        .Err(m) => assert !m.contains("\ndecision: permit"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "hardening: trace detail size bounded with big set attribute" {
+    let p = Policy.new("docs", "tenant-a")
+    let r = probe_rule("r1", Effect.Permit)
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        r.add_condition(cond_contains("subject.groups", "need${i}"))
+        i = i + 1
+    }
+    p.add_rule(r)
+    let roles = Vec.new<str>()
+    roles.push("viewer")
+    let principal = match AuthenticatedSubject.new("ana", "tenant-a", roles) {
+        .Ok(v) => v,
+        .Err(_) => AuthenticatedSubject {
+            subject_id: "ana", tenant: "tenant-a",
+            role_names: Vec.new<str>(), subject_attrs: Vec.new<Attr>(),
+        },
+    }
+    let groups = Vec.new<str>()
+    let j: u64 = 0
+    loop {
+        if j >= 256 { break }
+        groups.push("group-${j}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        j = j + 1
+    }
+    assert principal.set_attr(attr_set("subject.groups", groups)).is_empty()
+    let snapshot = match ResourceSnapshot.new("tenant-a", "docs/spec") {
+        .Ok(v) => v,
+        .Err(_) => ResourceSnapshot {
+            tenant: "tenant-a", resource_id: "docs/spec",
+            resource_attrs: Vec.new<Attr>(),
+        },
+    }
+    let d = p.evaluate(Request.new(principal, "doc:read", snapshot, ServerContext.new()))
+    assert d.trace[0].detail.len() < 8192
+}
+
+test "hardening: expiry boundary and decision accessors" {
+    let p = Policy.new("docs", "tenant-a")
+    p.add_rule(probe_rule("r1", Effect.Permit))
+    let d = p.evaluate_at(
+        probe_request("viewer", "doc:read", "docs/spec"),
+        Evaluation.new("req-1", 1000, 60))
+    assert d.is_permit_at(1000)
+    assert d.is_permit_at(1059)
+    assert !d.is_permit_at(1060)
+    assert !d.is_permit_at(999)
+    assert !d.is_permit()
+    // Decision fields are private; downstream code reads the
+    // binding through accessors and cannot rewrite it.
+    assert d.expires_at() == 1060
+    assert d.evaluated_at() == 1000
+    assert d.request_id() == "req-1"
+}
+
+test "hardening: obligation discharge variants do not forge" {
+    let p = Policy.new("docs", "tenant-a")
+    let r = probe_rule("r1", Effect.Permit)
+    r.add_obligation(Obligation.new("log", "access"))
+    p.add_rule(r)
+    let d = p.evaluate(probe_request("viewer", "doc:read", "docs/spec"))
+    assert !d.discharge("LOG", "access").is_empty()
+    assert !d.discharge("log ", "access").is_empty()
+    assert !d.discharge("log", "access ").is_empty()
+    assert !d.discharge("l\u{43e}g", "access").is_empty()
+    assert !d.is_permit()
+    assert d.discharge("log", "access").is_empty()
+    assert d.is_permit()
+    assert !d.discharge("log", "access").is_empty()
+}
+
+test "hardening: selector prefix boundary" {
+    assert !pattern_match("docs/*", "docs2/spec")
+    assert !pattern_match("docs/*", "docs/")
+    assert !pattern_match("doc:*", "doc:")
+    let p = Policy.new("docs", "tenant-a")
+    let r = Rule.permit("r1")
+    r.add_role("viewer")
+    r.add_action("doc:*")
+    r.add_resource("docs/*")
+    p.add_rule(r)
+    assert p.evaluate(probe_request("viewer", "doc:", "docs/spec")).is_deny()
+}
+
+test "hardening: json extreme depth and misc forms" {
+    let text = ""
+    let i: u64 = 0
+    loop {
+        if i >= 400000 { break }
+        text.push("[")
+        i = i + 1
+    }
+    loop {
+        if i == 0 { break }
+        text.push("]")
+        i = i - 1
+    }
+    assert parse_policy_json(text) is .Err(_)
+    assert parse_policy_json("\u{feff}{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[]} garbage") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":99999999999999999999,\"rules\":[]}") is .Err(_)
+    let big = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.level\",\"op\":\"gt\",\"value\":9223372036854775808}]}]}"
+    assert parse_policy_json(big) is .Err(_)
+    let roles_dup = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{\"admin\":[\"editor\"],\"adm\\u0069n\":[\"viewer\"]},\"rules\":[]}"
+    assert parse_policy_json(roles_dup) is .Err(_)
+    let cycle = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{\"a\":[\"b\"],\"b\":[\"a\"]},\"rules\":[]}"
+    assert parse_policy_json(cycle) is .Err(_)
+}
+
+test "hardening: unicode text does not trap escape or json" {
+    let p = Policy.new("café-政策", "tenant-a")
+    let r = probe_rule("r1", Effect.Permit)
+    r.add_condition(cond_eq_str("subject.dept", "département-政策"))
+    r.add_obligation(Obligation.new("log", "accès-政策"))
+    p.add_rule(r)
+    let d = p.evaluate(probe_request("viewer", "doc:read", "docs/spec"))
+    assert d.explain().contains("café")
+    assert policy_to_json(p).contains("café")
+    assert !p.fingerprint().is_empty()
+    assert audit_escape("ané-政策") == "ané-政策"
+}
+
+
+priv fn p2_request(role: str) -> Request {
+    let roles = Vec.new<str>()
+    roles.push(role.clone())
+    let principal = match AuthenticatedSubject.new("ana", "tenant-a", roles) {
+        .Ok(v) => v,
+        .Err(_) => AuthenticatedSubject {
+            subject_id: "ana", tenant: "tenant-a",
+            role_names: Vec.new<str>(), subject_attrs: Vec.new<Attr>(),
+        },
+    }
+    let snapshot = match ResourceSnapshot.new("tenant-a", "docs/spec") {
+        .Ok(v) => v,
+        .Err(_) => ResourceSnapshot {
+            tenant: "tenant-a", resource_id: "docs/spec",
+            resource_attrs: Vec.new<Attr>(),
+        },
+    }
+    Request.new(principal, "doc:read", snapshot, ServerContext.new())
+}
+
+priv fn p2_rule(id: str, effect: Effect) -> Rule {
+    let r = Rule.new(id, effect)
+    r.add_role("viewer")
+    r.add_action("doc:read")
+    r.add_resource("docs/*")
+    r
+}
+
+// Deny rule whose condition value type can never hold: silently
+// inapplicable, permit wins. Desired: policy invalid.
+test "hardening: deny condition type mismatch invalid" {
+    let p = Policy.new("docs", "tenant-a")
+    p.add_rule(p2_rule("allow", Effect.Permit))
+    let deny = p2_rule("block", Effect.Deny)
+    deny.add_condition(Condition.new("env.level", Op.Gt, AttrValue.Str { v: "5" }))
+    p.add_rule(deny)
+    assert !p.validate().is_empty()
+    assert p.evaluate(p2_request("viewer")).is_deny()
+    // JSON form of the same trap must not load.
+    let text = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"b\",\"effect\":\"deny\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.level\",\"op\":\"gt\",\"value\":\"5\"}]}]}"
+    assert parse_policy_json(text) is .Err(_)
+    // in/contains/prefix/substring mismatches too.
+    let q = Policy.new("docs", "tenant-a")
+    let d2 = p2_rule("block2", Effect.Deny)
+    d2.add_condition(Condition.new("subject.dept", Op.In, AttrValue.Str { v: "eng" }))
+    q.add_rule(d2)
+    assert !q.validate().is_empty()
+    let s = Policy.new("docs", "tenant-a")
+    let d3 = p2_rule("block3", Effect.Deny)
+    let groups = Vec.new<str>()
+    groups.push("admin")
+    d3.add_condition(Condition.new("subject.groups", Op.Contains, AttrValue.StrSet { v: groups }))
+    s.add_rule(d3)
+    assert !s.validate().is_empty()
+}
+
+// exists takes no value: JSON with a value, and a hand-built
+// exists with a non-true value, must not load/validate (and must
+// not change the fingerprint of a semantically identical policy).
+test "hardening: exists with value refused" {
+    let text = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.mfa\",\"op\":\"exists\",\"value\":false}]}]}"
+    assert parse_policy_json(text) is .Err(_)
+    let p = Policy.new("docs", "tenant-a")
+    let r = p2_rule("r1", Effect.Permit)
+    r.add_condition(Condition.new("env.mfa", Op.Exists, AttrValue.Bool { v: false }))
+    p.add_rule(r)
+    assert !p.validate().is_empty()
+}
+
+// Valid long resource selector (base 512 + /*) must still
+// fingerprint, else is_permit_for can never pass.
+test "hardening: long resource selector fingerprints" {
+    let base = ""
+    let i: u64 = 0
+    loop {
+        if i >= 512 { break }
+        base.push("a")
+        i = i + 1
+    }
+    let p = Policy.new("docs", "tenant-a")
+    let r = Rule.permit("r1")
+    r.add_role("viewer")
+    r.add_action("doc:read")
+    r.add_resource("${base}/*")
+    p.add_rule(r)
+    assert p.validate().is_empty()
+    assert !p.fingerprint().is_empty()
+}
+
+// subject.roles: held only or effective? Deny condition
+// contains viewer must fire for admin who inherits viewer.
+test "hardening: subject roles contains effective" {
+    let p = Policy.new("docs", "tenant-a")
+    p.inherit("admin", "viewer")
+    p.add_rule(p2_rule("allow", Effect.Permit))
+    let deny = p2_rule("block", Effect.Deny)
+    deny.add_condition(cond_contains("subject.roles", "viewer"))
+    p.add_rule(deny)
+    let d = p.evaluate(p2_request("admin"))
+    assert d.is_deny()
+}
+
+// Role depth boundary exact, both edge orders; cycle variants.
+test "hardening: role depth boundary and cycles" {
+    let p = Policy.new("deep", "tenant-a")
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        p.inherit("r${i}", "r${i + 1}")
+        i = i + 1
+    }
+    assert p.validate().is_empty()
+    p.inherit("r32", "r33")
+    assert !p.validate().is_empty()
+    // Reverse-ordered edges, depth 33.
+    let q = Policy.new("deep", "tenant-a")
+    let j: u64 = 33
+    loop {
+        if j == 0 { break }
+        q.inherit("r${j - 1}", "r${j}")
+        j = j - 1
+    }
+    assert !q.validate().is_empty()
+    // Diamond reaching depth 33 through a shortcut-free path.
+    let s = Policy.new("deep", "tenant-a")
+    s.inherit("top", "a1")
+    s.inherit("top", "b1")
+    let k: u64 = 1
+    loop {
+        if k >= 33 { break }
+        s.inherit("a${k}", "a${k + 1}")
+        s.inherit("b${k}", "b${k + 1}")
+        k = k + 1
+    }
+    assert !s.validate().is_empty()
+    // Duplicate edges pushed directly (pub field) forming cycle.
+    let c = Policy.new("cyc", "tenant-a")
+    c.role_edges.push(RoleEdge { role: "a", inherits: "b" })
+    c.role_edges.push(RoleEdge { role: "a", inherits: "b" })
+    c.role_edges.push(RoleEdge { role: "b", inherits: "a" })
+    assert !c.validate().is_empty()
+    // Self loop via JSON.
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{\"a\":[\"a\"]},\"rules\":[]}") is .Err(_)
+}
+
+// JSON number/string edge forms.
+test "hardening: json number and string forms" {
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":01,\"rules\":[]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"version\":+1,\"rules\":[]}") is .Err(_)
+    let exp = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.level\",\"op\":\"gt\",\"value\":1e3}]}]}"
+    assert parse_policy_json(exp) is .Err(_)
+    let negzero = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.level\",\"op\":\"eq\",\"value\":-0}]}]}"
+    match parse_policy_json(negzero) {
+        .Ok(pol) => {
+            let plain = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.level\",\"op\":\"eq\",\"value\":0}]}]}"
+            match parse_policy_json(plain) {
+                .Ok(other) => assert pol.fingerprint() == other.fingerprint(),
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    // Lone surrogate and raw control in strings.
+    assert parse_policy_json("{\"name\":\"x\\ud800\",\"tenant_id\":\"tenant-a\",\"rules\":[]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\ty\",\"tenant_id\":\"tenant-a\",\"rules\":[]}") is .Err(_)
+    // Depth exactly at cap inside a value: still refused by type.
+    let deep = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"subject.dept\",\"op\":\"eq\",\"value\":[[[[\"eng\"]]]]}]}]}"
+    assert parse_policy_json(deep) is .Err(_)
+}
+
+// Fingerprint: semantically different policies must differ;
+// obligation kind/detail boundary, condition value boundaries.
+test "hardening: fingerprint boundaries differ" {
+    let a = Policy.new("docs", "tenant-a")
+    let ra = p2_rule("r1", Effect.Permit)
+    ra.add_obligation(Obligation.new("a:b", "c"))
+    a.add_rule(ra)
+    let b = Policy.new("docs", "tenant-a")
+    let rb = p2_rule("r1", Effect.Permit)
+    rb.add_obligation(Obligation.new("a", "b:c"))
+    b.add_rule(rb)
+    assert a.fingerprint() != b.fingerprint()
+    // eq int 1 vs eq str "1" vs eq bool true differ.
+    let c = Policy.new("docs", "tenant-a")
+    let rc = p2_rule("r1", Effect.Permit)
+    rc.add_condition(cond_eq_int("env.level", 1))
+    c.add_rule(rc)
+    let e = Policy.new("docs", "tenant-a")
+    let re = p2_rule("r1", Effect.Permit)
+    re.add_condition(cond_eq_str("env.level", "1"))
+    e.add_rule(re)
+    assert c.fingerprint() != e.fingerprint()
+    // Permit vs deny same id differ; version differs; tenant differs.
+    let f = Policy.new("docs", "tenant-a")
+    f.add_rule(p2_rule("r1", Effect.Deny))
+    let g = Policy.new("docs", "tenant-a")
+    g.add_rule(p2_rule("r1", Effect.Permit))
+    assert f.fingerprint() != g.fingerprint()
+    assert g.set_version(2).is_empty()
+    let h = Policy.new("docs", "tenant-a")
+    h.add_rule(p2_rule("r1", Effect.Permit))
+    assert g.fingerprint() != h.fingerprint()
+}
+
+// Expiry: rollback before evaluated_at, discharge after expiry,
+// forged evaluated/expires pairs via pub fields (documented hole
+// until fields go private; assert current behaviour separately).
+test "hardening: expiry rollback and late discharge" {
+    let p = Policy.new("docs", "tenant-a")
+    let r = p2_rule("r1", Effect.Permit)
+    r.add_obligation(Obligation.new("log", "access"))
+    p.add_rule(r)
+    let d = p.evaluate_at(p2_request("viewer"), Evaluation.new("req-1", 1000, 60))
+    assert !d.is_permit_at(999)
+    assert d.discharge("log", "access").is_empty()
+    assert !d.is_permit_at(999)
+    assert d.is_permit_at(1000)
+    assert !d.is_permit_at(1060)
+    assert !d.is_permit_at(-5)
+    assert !d.is_permit_at(9223372036854775807)
+    // Future-dated binding is not actionable at real now.
+    let future = p.evaluate_at(p2_request("viewer"), Evaluation.new("req-2", 2000000000, 60))
+    assert future.discharge("log", "access").is_empty()
+    assert !future.is_permit_at(1700000000)
+    // Overflow evaluated_at denied.
+    let over = p.evaluate_at(
+        p2_request("viewer"),
+        Evaluation.new("req-3", 9223372036854775807, 60))
+    assert over.is_deny()
+}
+
+test "hardening: decision copies and accessor lists cannot discharge the original" {
+    let p = Policy.new("docs", "tenant-a")
+    let r = probe_rule("r1", Effect.Permit)
+    r.add_obligation(Obligation.new("log", "access"))
+    p.add_rule(r)
+    let d = p.evaluate(probe_request("viewer", "doc:read", "docs/spec"))
+    // Mutating a returned obligations list changes nothing.
+    let listed = d.obligations()
+    listed.clear()
+    assert d.has_pending_obligations()
+    assert !d.is_permit()
+    // Discharging a copy does not discharge the original.
+    let copy = d.clone()
+    assert copy.discharge("log", "access").is_empty()
+    assert copy.is_permit()
+    assert !d.is_permit()
+    assert d.discharge("log", "access").is_empty()
+    assert d.is_permit()
+    assert d.effect() is .Permit
+    assert d.matched_permits().contains("r1")
+    assert d.matched_denies().is_empty()
+    assert d.discharged_obligations().len() == 1
+}
+
+test "hardening: effective roles helper is bounded on unvalidated policies" {
+    let p = Policy.new("docs", "tenant-a")
+    let i: u64 = 0
+    loop {
+        if i > max_role_edges() { break }
+        p.inherit("role-${i}", "parent-${i}")
+        i = i + 1
+    }
+    assert p.effective_roles(one_role("role-0")).is_empty()
+    let q = Policy.new("docs", "tenant-a")
+    q.inherit("admin", "viewer")
+    let many = Vec.new<str>()
+    let j: u64 = 0
+    loop {
+        if j > max_subject_roles() { break }
+        many.push("role-${j}")
+        j = j + 1
+    }
+    assert q.effective_roles(many).is_empty()
+    assert q.effective_roles(one_role("admin")).contains("viewer")
+}
+
+test "hardening: exists condition round trips without a value" {
+    let p = Policy.new("docs", "tenant-a")
+    let r = probe_rule("r1", Effect.Permit)
+    r.add_condition(cond_exists("env.mfa"))
+    p.add_rule(r)
+    let text = policy_to_json(p)
+    assert text.contains("\"op\":\"exists\"}")
+    let reparsed = parse_policy_json(text)
+    assert reparsed is .Ok(_)
+    match reparsed {
+        .Ok(q) => assert q.fingerprint() == p.fingerprint(),
+        .Err(_) => assert false,
+    }
+}
+
+// ---------- r3: signed decisions, replay, canonical, diamond ----------
+
+priv fn signing_key() -> Vec<u8> {
+    let key = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        key.push((i * 7 + 11).to_u8())
+        i = i + 1
+    }
+    key
+}
+
+priv fn other_signing_key() -> Vec<u8> {
+    let key = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        key.push((i * 13 + 101).to_u8())
+        i = i + 1
+    }
+    key
+}
+
+priv fn signing_policy() -> Policy {
+    let p = Policy.new_with_version("docs", "tenant-a", 3)
+    p.inherit("editor", "viewer")
+    let r = p2_rule("allow-read", Effect.Permit)
+    r.add_obligation(Obligation.new("step-up", "mfa"))
+    r.add_obligation(Obligation.new("log", "access"))
+    p.add_rule(r)
+    p
+}
+
+priv fn discharged_permit(p: Policy) -> Decision {
+    let d = p.evaluate_at(
+        p2_request("editor"), Evaluation.new("req-42", 1000, 600))
+    assert d.effect() is .Permit
+    assert d.discharge("step-up", "mfa").is_empty()
+    assert d.discharge("log", "access").is_empty()
+    d
+}
+
+priv fn must_sign(d: Decision) -> SignedDecision {
+    match d.sign("key-2026-01", signing_key()) {
+        .Ok(s) => s,
+        .Err(_) => SignedDecision.from_parts(d, "", ""),
+    }
+}
+
+test "signing: round trip and bound permit gate" {
+    let p = signing_policy()
+    let signed = must_sign(discharged_permit(p))
+    assert signed.key_id() == "key-2026-01"
+    assert signed.signature().starts_with("v1:key-2026-01:")
+    assert signed.signature().len() == 3 + 11 + 1 + 64
+    assert signed.verify("key-2026-01", signing_key())
+    assert signed.is_permit_at("key-2026-01", signing_key(), 1000)
+    assert signed.is_permit_for("key-2026-01", signing_key(), p, 1599)
+    assert !signed.is_permit_at("key-2026-01", signing_key(), 1600)
+    assert !signed.is_permit_at("key-2026-01", signing_key(), 999)
+    let expect = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1200)
+    assert signed.is_permit_bound("key-2026-01", signing_key(), p, expect)
+    // Every bound field must match exactly.
+    let wrong_request = DecisionExpectation.new(
+        "req-43", "ana", "doc:read", "docs/spec", 1200)
+    assert !signed.is_permit_bound(
+        "key-2026-01", signing_key(), p, wrong_request)
+    let wrong_subject = DecisionExpectation.new(
+        "req-42", "mallory", "doc:read", "docs/spec", 1200)
+    assert !signed.is_permit_bound(
+        "key-2026-01", signing_key(), p, wrong_subject)
+    let wrong_action = DecisionExpectation.new(
+        "req-42", "ana", "doc:write", "docs/spec", 1200)
+    assert !signed.is_permit_bound(
+        "key-2026-01", signing_key(), p, wrong_action)
+    let wrong_resource = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/other", 1200)
+    assert !signed.is_permit_bound(
+        "key-2026-01", signing_key(), p, wrong_resource)
+    let empty_expect = DecisionExpectation.new("", "ana", "doc:read", "docs/spec", 1200)
+    assert !signed.is_permit_bound(
+        "key-2026-01", signing_key(), p, empty_expect)
+    // A superseded policy version refuses the same signature.
+    let newer = signing_policy()
+    assert newer.set_version(4).is_empty()
+    assert !signed.is_permit_bound("key-2026-01", signing_key(), newer, expect)
+    // Clock rollback inside the window: a monotonic floor at or
+    // before evaluation passes, a floor after evaluation (the
+    // verifier has already seen a later time) refuses, and a now
+    // below the floor refuses.
+    let floored = expect.with_not_before(1000)
+    assert signed.is_permit_bound("key-2026-01", signing_key(), p, floored)
+    let rolled = expect.with_not_before(1001)
+    assert !signed.is_permit_bound("key-2026-01", signing_key(), p, rolled)
+    let now_rolled = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1100).with_not_before(1200)
+    assert !signed.is_permit_bound(
+        "key-2026-01", signing_key(), p, now_rolled)
+}
+
+test "signing: tampered decision fields fail verification" {
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    let signed = must_sign(d)
+    let key_id = signed.key_id()
+    let signature = signed.signature()
+    // Host code can reach the fields (privacy is not enforced);
+    // every alteration must break the MAC.
+    let forged = d.clone()
+    forged.expires_at = 999999
+    assert !SignedDecision.from_parts(forged, key_id, signature)
+        .verify(key_id, signing_key())
+    let forged2 = d.clone()
+    forged2.subject = "mallory"
+    assert !SignedDecision.from_parts(forged2, key_id, signature)
+        .verify(key_id, signing_key())
+    let forged3 = d.clone()
+    forged3.resource = "docs/secret"
+    assert !SignedDecision.from_parts(forged3, key_id, signature)
+        .verify(key_id, signing_key())
+    let forged4 = d.clone()
+    forged4.tenant_id = "tenant-b"
+    assert !SignedDecision.from_parts(forged4, key_id, signature)
+        .verify(key_id, signing_key())
+    let forged5 = d.clone()
+    forged5.discharged_obligations.clear()
+    assert !SignedDecision.from_parts(forged5, key_id, signature)
+        .verify(key_id, signing_key())
+    let forged6 = d.clone()
+    forged6.effective_roles.push("admin")
+    assert !SignedDecision.from_parts(forged6, key_id, signature)
+        .verify(key_id, signing_key())
+    let forged7 = d.clone()
+    forged7.trace[0].detail = "matched (edited)"
+    assert !SignedDecision.from_parts(forged7, key_id, signature)
+        .verify(key_id, signing_key())
+    let forged8 = d.clone()
+    forged8.reason = "permit rule matched (edited)"
+    assert !SignedDecision.from_parts(forged8, key_id, signature)
+        .verify(key_id, signing_key())
+    let forged9 = d.clone()
+    forged9.policy_version = 99
+    assert !SignedDecision.from_parts(forged9, key_id, signature)
+        .verify(key_id, signing_key())
+    let forged10 = d.clone()
+    forged10.request_id = "req-99"
+    assert !SignedDecision.from_parts(forged10, key_id, signature)
+        .verify(key_id, signing_key())
+    // The untouched decision still verifies.
+    assert signed.verify(key_id, signing_key())
+}
+
+test "signing: discharge after sign invalidates, pending not actionable" {
+    let p = signing_policy()
+    let pending = p.evaluate_at(
+        p2_request("editor"), Evaluation.new("req-42", 1000, 600))
+    let signed_pending = must_sign(pending)
+    // Authentic, but obligations are still pending.
+    assert signed_pending.verify("key-2026-01", signing_key())
+    assert !signed_pending.is_permit_at("key-2026-01", signing_key(), 1200)
+    // Discharging a copy and presenting it under the old
+    // signature is the obligation-discharge replay: refused.
+    let discharged_copy = pending.clone()
+    assert discharged_copy.discharge("step-up", "mfa").is_empty()
+    assert discharged_copy.discharge("log", "access").is_empty()
+    assert discharged_copy.is_permit_at(1200)
+    let replay = SignedDecision.from_parts(
+        discharged_copy, signed_pending.key_id(), signed_pending.signature())
+    assert !replay.verify("key-2026-01", signing_key())
+    assert !replay.is_permit_at("key-2026-01", signing_key(), 1200)
+    // Clearing pending obligations outright is refused too.
+    let cleared = pending.clone()
+    cleared.obligations.clear()
+    assert !SignedDecision.from_parts(
+        cleared, signed_pending.key_id(), signed_pending.signature())
+        .verify("key-2026-01", signing_key())
+    // Transplanting a discharged list from another decision
+    // (different request) under this signature is refused.
+    let other = p.evaluate_at(
+        p2_request("editor"), Evaluation.new("req-43", 1000, 600))
+    assert other.discharge("step-up", "mfa").is_empty()
+    assert other.discharge("log", "access").is_empty()
+    let transplanted = pending.clone()
+    transplanted.obligations.clear()
+    transplanted.discharged_obligations = other.discharged_obligations.clone()
+    assert !SignedDecision.from_parts(
+        transplanted, signed_pending.key_id(), signed_pending.signature())
+        .verify("key-2026-01", signing_key())
+}
+
+test "signing: malformed key key-id and signature fail closed" {
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    let signed = must_sign(d)
+    let signature = signed.signature()
+    // Wrong key, wrong key id.
+    assert !signed.verify("key-2026-01", other_signing_key())
+    assert !signed.verify("key-2026-02", signing_key())
+    // Short, all-zero, and oversized keys cannot sign or verify.
+    let short_key = Vec.new<u8>()
+    short_key.push(1)
+    assert d.sign("key-2026-01", short_key) is .Err(_)
+    assert !signed.verify("key-2026-01", short_key)
+    let zero_key = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        zero_key.push(0)
+        i = i + 1
+    }
+    assert d.sign("key-2026-01", zero_key) is .Err(_)
+    assert !signed.verify("key-2026-01", zero_key)
+    let long_key = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= 513 { break }
+        long_key.push((j % 251 + 1).to_u8())
+        j = j + 1
+    }
+    assert d.sign("key-2026-01", long_key) is .Err(_)
+    // Malformed key ids cannot sign.
+    assert d.sign("", signing_key()) is .Err(_)
+    assert d.sign("key:1", signing_key()) is .Err(_)
+    assert d.sign("key..1", signing_key()) is .Err(_)
+    assert d.sign("-key", signing_key()) is .Err(_)
+    assert d.sign("key 1", signing_key()) is .Err(_)
+    // Signature malleability: uppercase hex, other version,
+    // extra segment, whitespace, truncation all refuse.
+    let hex_part = signature[signature.len() - 64..signature.len()]
+    assert !d.verify_signature(
+        "key-2026-01", signing_key(), "v1:key-2026-01:${hex_part}0")
+    assert !d.verify_signature(
+        "key-2026-01", signing_key(), "v2:key-2026-01:${hex_part}")
+    assert !d.verify_signature(
+        "key-2026-01", signing_key(), " ${signature}")
+    assert !d.verify_signature(
+        "key-2026-01", signing_key(), "${signature} ")
+    assert !d.verify_signature(
+        "key-2026-01", signing_key(),
+        signature[0..signature.len() - 1])
+    let upper = "v1:key-2026-01:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert !d.verify_signature("key-2026-01", signing_key(), upper)
+    assert !d.verify_signature("key-2026-01", signing_key(), "")
+    assert d.verify_signature("key-2026-01", signing_key(), signature)
+}
+
+test "signing: untimed redacted and inconsistent decisions refused" {
+    let p = signing_policy()
+    // Plain evaluate: no request binding, no expiry.
+    let untimed = p.evaluate(p2_request("editor"))
+    assert untimed.sign("key-2026-01", signing_key()) is .Err(_)
+    assert untimed.signing_payload("key-2026-01") is .Err(_)
+    // Tenant-mismatch denial: policy identity is redacted, so
+    // there is no honest statement to sign.
+    let foreign = make_request("mallory", "tenant-b", "editor", "doc:read", "docs/spec")
+    let redacted = p.evaluate_at(foreign, Evaluation.new("req-7", 1000, 600))
+    assert redacted.is_deny()
+    assert redacted.sign("key-2026-01", signing_key()) is .Err(_)
+    // A consistent deny does sign, and never becomes a permit.
+    let deny_policy = Policy.new("docs", "tenant-a")
+    deny_policy.add_rule(p2_rule("block", Effect.Deny))
+    let denied = deny_policy.evaluate_at(
+        p2_request("viewer"), Evaluation.new("req-8", 1000, 600))
+    let signed_deny = must_sign(denied)
+    assert signed_deny.verify("key-2026-01", signing_key())
+    assert !signed_deny.is_permit_at("key-2026-01", signing_key(), 1200)
+    // Hand-built inconsistencies evaluate could never produce.
+    let d = discharged_permit(p)
+    let no_rule = d.clone()
+    no_rule.matched_permits.clear()
+    assert no_rule.sign("key-2026-01", signing_key()) is .Err(_)
+    let also_denied = d.clone()
+    also_denied.matched_denies.push("block")
+    assert also_denied.sign("key-2026-01", signing_key()) is .Err(_)
+    let long_ttl = d.clone()
+    long_ttl.expires_at = long_ttl.evaluated_at + 3601
+    assert long_ttl.sign("key-2026-01", signing_key()) is .Err(_)
+    let both_ways = d.clone()
+    both_ways.obligations.push(Obligation.new("log", "access"))
+    assert both_ways.sign("key-2026-01", signing_key()) is .Err(_)
+    let dup_role = d.clone()
+    dup_role.effective_roles.push(dup_role.effective_roles[0].clone())
+    assert dup_role.sign("key-2026-01", signing_key()) is .Err(_)
+}
+
+test "signing: payload boundaries and obligation kind detail split" {
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    let payload = match d.signing_payload("key-2026-01") {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+    assert payload.starts_with("bloodstack-authz/decision-signature/v1\n")
+    assert payload.contains("alg=11:hmac-sha256\n")
+    assert payload.contains("key_id=11:key-2026-01\n")
+    assert payload.contains("subject=3:ana\n")
+    assert payload.contains("request_id=6:req-42\n")
+    // ("a:b", "c") and ("a", "b:c") are different obligations and
+    // must not share a signature.
+    let pa = Policy.new("docs", "tenant-a")
+    let ra = p2_rule("allow", Effect.Permit)
+    ra.add_obligation(Obligation.new("a:b", "c"))
+    pa.add_rule(ra)
+    let da = pa.evaluate_at(
+        p2_request("viewer"), Evaluation.new("req-1", 1000, 600))
+    assert da.discharge("a:b", "c").is_empty()
+    let pb = Policy.new("docs", "tenant-a")
+    let rb = p2_rule("allow", Effect.Permit)
+    rb.add_obligation(Obligation.new("a", "b:c"))
+    pb.add_rule(rb)
+    let db = pb.evaluate_at(
+        p2_request("viewer"), Evaluation.new("req-1", 1000, 600))
+    assert db.discharge("a", "b:c").is_empty()
+    let sa = must_sign(da)
+    let sb = must_sign(db)
+    assert sa.signature() != sb.signature()
+    assert !da.verify_signature("key-2026-01", signing_key(), sb.signature())
+    assert !db.verify_signature("key-2026-01", signing_key(), sa.signature())
+}
+
+test "hardening: signed permit replay needs caller single-use record" {
+    // Stateless honesty: the same bound permit verifies twice
+    // inside its window. Binding stops replay onto another
+    // request/subject/action/resource; single-use within the
+    // window is the verifier's spent-request-id record.
+    let p = signing_policy()
+    let signed = must_sign(discharged_permit(p))
+    let expect = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1200)
+    assert signed.is_permit_bound("key-2026-01", signing_key(), p, expect)
+    assert signed.is_permit_bound("key-2026-01", signing_key(), p, expect)
+    let other_request = DecisionExpectation.new(
+        "req-43", "ana", "doc:read", "docs/spec", 1200)
+    assert !signed.is_permit_bound(
+        "key-2026-01", signing_key(), p, other_request)
+}
+
+test "hardening: canonical fingerprint refuses aliasing shapes" {
+    // Exists with a forged value: invalid policy, and it must not
+    // fingerprint or serialise as the real exists policy.
+    let real = Policy.new("docs", "tenant-a")
+    let rr = probe_rule("r1", Effect.Permit)
+    rr.add_condition(cond_exists("env.mfa"))
+    real.add_rule(rr)
+    let forged = Policy.new("docs", "tenant-a")
+    let fr = probe_rule("r1", Effect.Permit)
+    fr.add_condition(
+        Condition.new("env.mfa", Op.Exists, AttrValue.Str { v: "forged" }))
+    forged.add_rule(fr)
+    assert !real.fingerprint().is_empty()
+    assert forged.fingerprint().is_empty()
+    assert policy_to_json(forged).is_empty()
+    assert !policy_to_json(real).is_empty()
+    // Duplicate rule ids: two identical rules must not
+    // fingerprint as one. Serialisation stays faithful and the
+    // parser refuses the document.
+    let single = Policy.new("docs", "tenant-a")
+    single.add_rule(probe_rule("r1", Effect.Permit))
+    let doubled = Policy.new("docs", "tenant-a")
+    doubled.add_rule(probe_rule("r1", Effect.Permit))
+    doubled.add_rule(probe_rule("r1", Effect.Permit))
+    assert !single.fingerprint().is_empty()
+    assert doubled.fingerprint().is_empty()
+    assert parse_policy_json(policy_to_json(doubled)) is .Err(_)
+    // Oversized set element: no unbounded canonical document.
+    let big = Policy.new("docs", "tenant-a")
+    let br = probe_rule("r1", Effect.Permit)
+    let vals = Vec.new<str>()
+    let element = ""
+    let i: u64 = 0
+    loop {
+        if i >= 20000 { break }
+        element.push("x")
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= 256 { break }
+        vals.push(element.clone())
+        j = j + 1
+    }
+    br.add_condition(cond_in("subject.dept", vals))
+    big.add_rule(br)
+    assert big.fingerprint().is_empty()
+    assert policy_to_json(big).is_empty()
+}
+
+test "hardening: canonical byte budget bounds validated policies" {
+    // Within every count cap (120 rules x 128 resource selectors
+    // plus one matching rule, under the 16384 selector total) but each selector is maximal,
+    // so the canonical form is megabytes: fingerprint refuses
+    // instead of building it on every evaluate, and
+    // is_permit_for fails closed on the empty fingerprint.
+    let pad = ""
+    let i: u64 = 0
+    loop {
+        if i >= 480 { break }
+        pad.push("x")
+        i = i + 1
+    }
+    let p = Policy.new("docs", "tenant-a")
+    let r: u64 = 0
+    loop {
+        if r >= 120 { break }
+        let rule = Rule.permit("rule-${r}")
+        rule.add_role("viewer")
+        rule.add_action("doc:read")
+        let k: u64 = 0
+        loop {
+            if k >= 128 { break }
+            rule.resources.push("docs/${pad}-${r}-${k}/*")
+            k = k + 1
+        }
+        p.add_rule(rule)
+        r = r + 1
+    }
+    let matching = Rule.permit("matching")
+    matching.add_role("viewer")
+    matching.add_action("doc:read")
+    matching.add_resource("docs/*")
+    p.add_rule(matching)
+    assert p.validate().is_empty()
+    assert p.fingerprint().is_empty()
+    assert policy_to_json(p).is_empty()
+    let d = p.evaluate_at(
+        probe_request("viewer", "doc:read", "docs/spec"),
+        Evaluation.new("req-big", 1000, 600))
+    assert d.effect() is .Permit
+    assert d.is_permit_at(1200)
+    assert !d.is_permit_for(p, 1200)
+    assert d.sign("key-2026-01", signing_key()) is .Err(_)
+}
+
+test "hardening: json semantic aliases share fingerprint by design" {
+    // The fingerprint binds decision semantics, not document
+    // bytes: escape forms, an empty roles object, key order, and
+    // whitespace alias deliberately. It is not a document hash.
+    let a = parse_policy_json(
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{\"admin\":[\"viewer\"]},\"rules\":[]}")
+    let b = parse_policy_json(
+        "{ \"rules\" : [], \"roles\" : { \"adm\\u0069n\" : [ \"viewer\" ] }, \"tenant_id\" : \"tenant-a\", \"name\" : \"x\" }")
+    match a {
+        .Ok(pa) => match b {
+            .Ok(pb) => assert pa.fingerprint() == pb.fingerprint(),
+            .Err(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    let c = parse_policy_json(
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{\"admin\":[]},\"rules\":[]}")
+    let d = parse_policy_json(
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[]}")
+    match c {
+        .Ok(pc) => match d {
+            .Ok(pd) => assert pc.fingerprint() == pd.fingerprint(),
+            .Err(_) => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    // Trailing garbage and a BOM are not aliases: refused.
+    assert parse_policy_json(
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[]} garbage")
+        is .Err(_)
+}
+
+priv fn diamond_policy(layers: u64, width: u64) -> Policy {
+    let p = Policy.new("docs", "tenant-a")
+    let w: u64 = 0
+    loop {
+        if w >= width { break }
+        p.inherit("root", "L1_${w}")
+        w = w + 1
+    }
+    let layer: u64 = 1
+    loop {
+        if layer >= layers { break }
+        let a: u64 = 0
+        loop {
+            if a >= width { break }
+            let b: u64 = 0
+            loop {
+                if b >= width { break }
+                p.inherit("L${layer}_${a}", "L${layer + 1}_${b}")
+                b = b + 1
+            }
+            a = a + 1
+        }
+        layer = layer + 1
+    }
+    p
+}
+
+test "hardening: role diamond closure validate and evaluate" {
+    // Width 5, depth 32: 5^31 paths, 161 roles, 780 edges.
+    // Closure, validation, and evaluation cost edges, not paths.
+    let p = diamond_policy(32, 5)
+    let rule = Rule.permit("deep")
+    rule.add_role("L32_4")
+    rule.add_action("doc:read")
+    rule.add_resource("docs/*")
+    p.add_rule(rule)
+    assert p.validate().is_empty()
+    let eff = p.effective_roles(one_role("root"))
+    assert eff.len() == 161
+    assert eff.contains("L32_0") && eff.contains("L32_4")
+    let d = p.evaluate_without_trace(
+        probe_request("root", "doc:read", "docs/spec"))
+    assert d.effect() is .Permit
+    assert d.effective_roles().len() == 161
+    // One more layer is past the depth cap, diamond or not.
+    let deep = diamond_policy(33, 2)
+    assert !deep.validate().is_empty()
+    // A back-edge closing the diamond into a cycle is invalid
+    // and permits nothing.
+    let cyclic = diamond_policy(8, 3)
+    cyclic.inherit("L8_0", "root")
+    let crule = Rule.permit("deep")
+    crule.add_role("L8_2")
+    crule.add_action("doc:read")
+    crule.add_resource("docs/*")
+    cyclic.add_rule(crule)
+    assert !cyclic.validate().is_empty()
+    assert cyclic.evaluate(
+        probe_request("root", "doc:read", "docs/spec")).is_deny()
+}
+
+test "hardening: effective roles refuses oversized role names" {
+    let p = Policy.new("docs", "tenant-a")
+    let big = ""
+    let i: u64 = 0
+    loop {
+        if i >= 100000 { break }
+        big.push("r")
+        i = i + 1
+    }
+    p.inherit(big, "viewer")
+    assert p.effective_roles(one_role(big)).is_empty()
+    // Any oversized edge poisons the unvalidated helper:
+    // no roles at all, never a partial closure.
+    assert p.effective_roles(one_role("viewer")).is_empty()
+    let q = Policy.new("docs", "tenant-a")
+    q.inherit("admin", big)
+    assert q.effective_roles(one_role("admin")).is_empty()
+    assert !q.validate().is_empty()
+    // Validate error messages stay bounded for oversized ids.
+    let bad = Policy.new("docs", "tenant-a")
+    let rule = Rule.permit(big)
+    rule.add_role("viewer")
+    rule.add_action("doc:read")
+    rule.add_resource("docs/*")
+    bad.add_rule(rule)
+    for problem in bad.validate() {
+        assert problem.len() < 512
+    }
+}
+
+test "signing: oversized trace payload refused before signing" {
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    let detail = ""
+    let i: u64 = 0
+    loop {
+        if i >= 8000 { break }
+        detail.push("x")
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= 200 { break }
+        d.trace.push(TraceEntry {
+            rule_id: "extra-${j}",
+            effect: Effect.Permit,
+            applicable: false,
+            detail: detail.clone(),
+        })
+        j = j + 1
+    }
+    assert d.sign("key-2026-01", signing_key()) is .Err(_)
+    assert d.signing_payload("key-2026-01") is .Err(_)
+}
+
+// ---------- r4: differential hardening round 4 ----------
+// Checklist (ethical-hacking.md): horizontal tenant transplant,
+// vertical role-graph escalation, workflow/obligation state,
+// operator whitelist injection, path double-encoding, crypto
+// key management/rotation, negative tests for every fix.
+test "hardening: deny runtime attribute type mismatch fails closed" {
+    // frozen as Str "true" instead of Bool true
+    let p = docs_policy()
+    let principal = must_subject(AuthenticatedSubject.new("ana", "tenant-a", one_role("editor")))
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    assert snapshot.set_attr(attr_str("resource.frozen", "true")).is_empty()
+    let context = ServerContext.new()
+    assert context.set_attr(attr_bool("env.mfa", true)).is_empty()
+    let d = p.evaluate(Request.new(principal, "doc:write", snapshot, context))
+    assert d.is_deny()
+    assert d.matched_denies.contains("frozen")
+}
+test "hardening: deny ordered-comparison type mismatch, typed and absent still decide" {
+    let p = Policy.new("docs", "tenant-a")
+    p.add_rule(p2_rule("allow", Effect.Permit))
+    let deny = p2_rule("block", Effect.Deny)
+    deny.add_condition(cond_gt("env.level", 5))
+    p.add_rule(deny)
+    let principal = must_subject(AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    let context = ServerContext.new()
+    assert context.set_attr(attr_str("env.level", "9")).is_empty()
+    assert p.evaluate(Request.new(principal, "doc:read", snapshot, context)).is_deny()
+    // correctly typed below threshold still permits
+    let context2 = ServerContext.new()
+    assert context2.set_attr(attr_int("env.level", 3)).is_empty()
+    let principal2 = must_subject(AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    let snapshot2 = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    assert p.evaluate(Request.new(principal2, "doc:read", snapshot2, context2)).effect() is .Permit
+    // absent still permits (absence is not evidence, documented)
+    assert p.evaluate(p2_request("viewer")).effect() is .Permit
+}
+test "hardening: effective roles helper refuses cycle depth self-loop wildcard" {
+    let p = Policy.new("cyc", "tenant-a")
+    p.inherit("a", "b")
+    p.inherit("b", "a")
+    assert p.effective_roles(one_role("a")).is_empty()
+    let s = Policy.new("self", "tenant-a")
+    s.inherit("a", "a")
+    assert s.effective_roles(one_role("a")).is_empty()
+    let deep = Policy.new("deep", "tenant-a")
+    let i: u64 = 0
+    loop {
+        if i >= 33 { break }
+        deep.inherit("r${i}", "r${i + 1}")
+        i = i + 1
+    }
+    assert deep.effective_roles(one_role("r0")).is_empty()
+    let star = Policy.new("star", "tenant-a")
+    star.inherit("admin", "*")
+    assert star.effective_roles(one_role("admin")).is_empty()
+    assert star.effective_roles(one_role("*")).is_empty()
+    let ok = Policy.new("ok", "tenant-a")
+    ok.inherit("admin", "viewer")
+    assert ok.effective_roles(one_role("admin")).len() == 2
+}
+test "hardening: policy version cannot roll back" {
+    let p = Policy.new_with_version("docs", "tenant-a", 3)
+    assert !p.set_version(2).is_empty()
+    assert p.version() == 3
+    assert p.set_version(3).is_empty()
+    assert p.set_version(4).is_empty()
+    assert !p.set_version(1).is_empty()
+}
+test "signing: trace and role inconsistency refused" {
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    let bad_trace = d.clone()
+    bad_trace.trace[0].applicable = false
+    assert bad_trace.sign("key-2026-01", signing_key()) is .Err(_)
+    let bad_effect = d.clone()
+    bad_effect.trace[0].effect = Effect.Deny
+    assert bad_effect.sign("key-2026-01", signing_key()) is .Err(_)
+    let no_roles = d.clone()
+    no_roles.effective_roles.clear()
+    assert no_roles.sign("key-2026-01", signing_key()) is .Err(_)
+    // trace-opted-out decision still signs
+    let untraced = p.evaluate_at(p2_request("editor"), Evaluation.without_trace("req-42", 1000, 600))
+    assert untraced.discharge("step-up", "mfa").is_empty()
+    assert untraced.discharge("log", "access").is_empty()
+    assert untraced.sign("key-2026-01", signing_key()) is .Ok(_)
+}
+test "signing: repeated-byte key and trailing-punctuation key id refused" {
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    let flat = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        flat.push(97)
+        i = i + 1
+    }
+    assert d.sign("key-2026-01", flat) is .Err(_)
+    assert d.sign("key-2026-01.", signing_key()) is .Err(_)
+    assert d.sign("key-2026-01-", signing_key()) is .Err(_)
+}
+test "hardening: resource double percent-encoding refused" {
+    assert ResourceSnapshot.new("tenant-a", "docs/%252e%252e/secret") is .Err(_)
+    assert ResourceSnapshot.new("tenant-a", "docs/%252fsecret") is .Err(_)
+    assert ResourceSnapshot.new("tenant-a", "docs/spec") is .Ok(_)
+}
+test "signing: transplant across tenant version and key rotation refused" {
+    let p = signing_policy()
+    let signed = must_sign(discharged_permit(p))
+    let expect = DecisionExpectation.new("req-42", "ana", "doc:read", "docs/spec", 1200)
+    // same name/version/rules, other tenant
+    let q = Policy.new_with_version("docs", "tenant-b", 3)
+    q.inherit("editor", "viewer")
+    let r = Rule.permit("allow-read")
+    r.add_role("viewer")
+    r.add_action("doc:read")
+    r.add_resource("docs/*")
+    r.add_obligation(Obligation.new("step-up", "mfa"))
+    r.add_obligation(Obligation.new("log", "access"))
+    q.add_rule(r)
+    assert !signed.is_permit_bound("key-2026-01", signing_key(), q, expect)
+    // version rollback policy object (constructed directly at v2)
+    let old = Policy.new_with_version("docs", "tenant-a", 2)
+    old.inherit("editor", "viewer")
+    let r2 = Rule.permit("allow-read")
+    r2.add_role("viewer")
+    r2.add_action("doc:read")
+    r2.add_resource("docs/*")
+    r2.add_obligation(Obligation.new("step-up", "mfa"))
+    r2.add_obligation(Obligation.new("log", "access"))
+    old.add_rule(r2)
+    assert !signed.is_permit_bound("key-2026-01", signing_key(), old, expect)
+    // key rotation confusion: same key bytes, new key id; old sig must fail
+    assert !signed.verify("key-2026-02", signing_key())
+    let d = discharged_permit(p)
+    let rotated = match d.sign("key-2026-02", signing_key()) { .Ok(s) => s, .Err(_) => signed }
+    assert rotated.signature() != signed.signature()
+    assert !d.verify_signature("key-2026-02", signing_key(), signed.signature())
+    assert !d.verify_signature("KEY-2026-01", signing_key(), signed.signature())
+    // floor persist semantics pin: equal floor passes, above evaluated fails
+    assert signed.is_permit_bound("key-2026-01", signing_key(), p, expect.with_not_before(1000))
+    assert !signed.is_permit_bound("key-2026-01", signing_key(), p, expect.with_not_before(1001))
+    assert !signed.is_permit_bound("key-2026-01", signing_key(), p, expect.with_not_before(-1))
+}
+test "hardening: condition operator injection refused" {
+    for op in ["EQ", "eq ", " eq", "equals", "eq\n", "__eq__", "gt;drop", "in[]"] {
+        let text = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.mfa\",\"op\":\"${op}\",\"value\":true}]}]}"
+        assert parse_policy_json(text) is .Err(_)
+    }
+    assert parse_op("eq") is .Some(_)
+    assert parse_op("EQ") is .None
+}
+test "hardening: fingerprint field-separator variants differ" {
+    // condition attr/value boundary, selector boundary, role edge boundary
+    let a = Policy.new("docs", "tenant-a")
+    let ra = p2_rule("r1", Effect.Permit)
+    ra.add_condition(cond_eq_str("subject.dept", "eng\",\"op\":\"ne"))
+    a.add_rule(ra)
+    let b = Policy.new("docs", "tenant-a")
+    let rb = p2_rule("r1", Effect.Permit)
+    rb.add_condition(cond_ne_str("subject.dept", "eng"))
+    b.add_rule(rb)
+    assert a.fingerprint() != b.fingerprint()
+    let c = Policy.new("docs", "tenant-a")
+    c.inherit("admin", "viewer")
+    c.add_rule(p2_rule("r1", Effect.Permit))
+    let e = Policy.new("docs", "tenant-a")
+    e.inherit("admin\",[\"viewer", "x")
+    e.add_rule(p2_rule("r1", Effect.Permit))
+    assert c.fingerprint() != e.fingerprint()
+    // name/tenant boundary
+    let f = Policy.new("docs\",\"tenant_id\":\"tenant-b", "tenant-a")
+    f.add_rule(p2_rule("r1", Effect.Permit))
+    let g = Policy.new("docs", "tenant-b")
+    g.add_rule(p2_rule("r1", Effect.Permit))
+    assert f.fingerprint() != g.fingerprint()
+}
+
+// Every operator family: a present attribute of the wrong type on
+// a selector-matching deny applies the deny (with its obligations
+// and a trace entry that says so, without leaking the value);
+// the same mismatch on a deny whose selectors do not match, or on
+// a permit rule, changes nothing beyond not holding.
+priv fn deny_mismatch_decision(
+    condition: Condition,
+    attr: Attr,
+    traced: bool,
+) -> Decision {
+    let p = Policy.new("docs", "tenant-a")
+    p.add_rule(p2_rule("allow", Effect.Permit))
+    let deny = p2_rule("block", Effect.Deny)
+    deny.add_condition(condition)
+    deny.add_obligation(Obligation.new("log", "blocked"))
+    p.add_rule(deny)
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    let context = ServerContext.new()
+    let problem = if attr.key.starts_with("subject.") {
+        principal.set_attr(attr)
+    } else if attr.key.starts_with("env.") {
+        context.set_attr(attr)
+    } else {
+        snapshot.set_attr(attr)
+    }
+    assert problem.is_empty()
+    let request = Request.new(principal, "doc:read", snapshot, context)
+    if traced {
+        return p.evaluate(request)
+    }
+    p.evaluate_without_trace(request)
+}
+
+test "hardening: deny type mismatch matrix and selector scope" {
+    let groups = Vec.new<str>()
+    groups.push("admin")
+    let cases = Vec.new<Decision>()
+    // eq bool vs string, eq int vs string, ne string vs int,
+    // in-set vs int, contains-set vs string, substring/prefix
+    // vs int, eq set vs string.
+    cases.push(deny_mismatch_decision(
+        cond_eq_bool("resource.frozen", true),
+        attr_str("resource.frozen", "true"), true))
+    cases.push(deny_mismatch_decision(
+        cond_eq_int("env.level", 5),
+        attr_str("env.level", "5"), true))
+    cases.push(deny_mismatch_decision(
+        cond_ne_str("subject.dept", "eng"),
+        attr_int("subject.dept", 5), true))
+    let depts = Vec.new<str>()
+    depts.push("eng")
+    cases.push(deny_mismatch_decision(
+        cond_in("subject.dept", depts),
+        attr_int("subject.dept", 5), true))
+    cases.push(deny_mismatch_decision(
+        cond_contains("subject.groups", "admin"),
+        attr_str("subject.groups", "admin"), true))
+    cases.push(deny_mismatch_decision(
+        cond_substring("subject.title", "admin"),
+        attr_int("subject.title", 5), true))
+    cases.push(deny_mismatch_decision(
+        cond_prefix("subject.title", "adm"),
+        attr_bool("subject.title", true), true))
+    cases.push(deny_mismatch_decision(
+        Condition.new("subject.groups", Op.Eq, AttrValue.StrSet { v: groups }),
+        attr_str("subject.groups", "admin"), true))
+    for d in cases {
+        assert d.is_deny()
+        assert d.matched_denies.contains("block")
+        assert d.obligations.len() == 1
+        assert d.trace[1].applicable
+        assert d.trace[1].detail.contains("type mismatch")
+        assert !d.trace[1].detail.contains("true")
+    }
+    // The no-trace hot path fails closed identically.
+    let untraced = deny_mismatch_decision(
+        cond_eq_bool("resource.frozen", true),
+        attr_str("resource.frozen", "true"), false)
+    assert untraced.is_deny()
+    assert untraced.matched_denies.contains("block")
+    // Selector scope: a mismatched deny for another action does
+    // not deny this request.
+    let p = Policy.new("docs", "tenant-a")
+    p.add_rule(p2_rule("allow", Effect.Permit))
+    let other = Rule.deny("block-write")
+    other.add_role("viewer")
+    other.add_action("doc:write")
+    other.add_resource("docs/*")
+    other.add_condition(cond_eq_bool("resource.frozen", true))
+    p.add_rule(other)
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    assert snapshot.set_attr(attr_str("resource.frozen", "true")).is_empty()
+    let d = p.evaluate(
+        Request.new(principal, "doc:read", snapshot, ServerContext.new()))
+    assert d.effect() is .Permit
+    // Correctly typed and false still permits: the deny is
+    // evidence-based, not a blanket refusal.
+    let typed = deny_mismatch_decision(
+        cond_eq_bool("resource.frozen", true),
+        attr_bool("resource.frozen", false), true)
+    assert typed.effect() is .Permit
+}
+
+// Discharge race, honestly pinned: decisions are values, so two
+// clones can each discharge and each act - the package is
+// stateless and cannot make a permit single-use. The signed form
+// at least refuses discharge-after-sign on every clone; acting
+// once remains the verifier's spent-request-id record.
+test "hardening: discharge clones and signed replay boundary" {
+    let p = signing_policy()
+    let pending = p.evaluate_at(
+        p2_request("editor"), Evaluation.new("req-42", 1000, 600))
+    let signed_pending = must_sign(pending)
+    let clones = Vec.new<Decision>()
+    clones.push(pending.clone())
+    clones.push(pending.clone())
+    for clone in mut clones {
+        assert clone.discharge("step-up", "mfa").is_empty()
+        assert clone.discharge("log", "access").is_empty()
+        assert clone.is_permit_at(1200)
+        // Neither clone verifies under the pending signature.
+        assert !SignedDecision.from_parts(
+            clone, signed_pending.key_id(), signed_pending.signature())
+            .verify("key-2026-01", signing_key())
+    }
+    // The original is untouched by either clone's discharge.
+    assert pending.has_pending_obligations()
+    assert !pending.is_permit_at(1200)
+}
+
+
+// ---------- r5: obligation / expectation tenant / numeric /
+// diamond cap / json dup+depth / trace PII / expiry boundary ----------
+
+test "hardening r5: expectation tenant binding signed and unsigned" {
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    let signed = must_sign(d)
+    // Correct tenant, both constructors and both builder orders.
+    let bound = DecisionExpectation.new_with_tenant(
+        "req-42", "tenant-a", "ana", "doc:read", "docs/spec", 1200)
+    assert bound.tenant_id == "tenant-a"
+    assert signed.is_permit_bound("key-2026-01", signing_key(), p, bound)
+    assert d.is_permit_bound(p, bound)
+    let chained = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1200)
+        .with_not_before(1000).with_tenant_id("tenant-a")
+    assert chained.not_before == 1000 && chained.tenant_id == "tenant-a"
+    assert signed.is_permit_bound("key-2026-01", signing_key(), p, chained)
+    let chained2 = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1200)
+        .with_tenant_id("tenant-a").with_not_before(1000)
+    assert chained2.not_before == 1000 && chained2.tenant_id == "tenant-a"
+    assert signed.is_permit_bound("key-2026-01", signing_key(), p, chained2)
+    // Wrong or malformed tenant refuses even though every other
+    // field and the active policy match: the verifier stated it
+    // is serving another tenant.
+    for tenant in ["tenant-b", "Tenant-A", "tenant a", "-tenant-a", "tenant..a"] {
+        let wrong = DecisionExpectation.new_with_tenant(
+            "req-42", tenant, "ana", "doc:read", "docs/spec", 1200)
+        assert !signed.is_permit_bound("key-2026-01", signing_key(), p, wrong)
+        assert !d.is_permit_bound(p, wrong)
+    }
+    // Legacy expectation without a tenant still binds through
+    // the active policy alone (additive API, no break).
+    let legacy = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1200)
+    assert legacy.tenant_id.is_empty()
+    assert signed.is_permit_bound("key-2026-01", signing_key(), p, legacy)
+    assert d.is_permit_bound(p, legacy)
+    // Unsigned bound gate still refuses a wrong request.
+    let wrong_req = DecisionExpectation.new_with_tenant(
+        "req-43", "tenant-a", "ana", "doc:read", "docs/spec", 1200)
+    assert !d.is_permit_bound(p, wrong_req)
+}
+
+test "hardening r5: trace detail and redacted explain carry no PII" {
+    let p = Policy.new("secret-policy-name", "tenant-a")
+    p.inherit("group-secret-layoff", "viewer")
+    let r = Rule.permit("r1")
+    r.add_role("admin-only")
+    r.add_action("doc:write")
+    r.add_resource("hr/*")
+    r.add_condition(cond_eq_str("subject.dept", "finance-secret"))
+    p.add_rule(r)
+    let principal = must_subject(AuthenticatedSubject.new(
+        "john.doe@example.com", "tenant-a", one_role("group-secret-layoff")))
+    assert principal.set_attr(
+        attr_str("subject.dept", "oncology-secret")).is_empty()
+    let snapshot = must_resource(
+        ResourceSnapshot.new("tenant-a", "patients/john-doe-ssn-123"))
+    let d = p.evaluate_at(
+        Request.new(principal, "doc:read", snapshot, ServerContext.new()),
+        Evaluation.new("req-secret-1", 1000, 60))
+    // Trace detail: policy selectors only, no actual roles,
+    // action, resource id, or attribute values.
+    let detail = d.trace[0].detail
+    assert !detail.contains("group-secret-layoff")
+    assert !detail.contains("patients/john-doe-ssn-123")
+    assert !detail.contains("doc:read")
+    assert !detail.contains("oncology-secret")
+    assert !detail.contains("finance-secret")
+    assert detail.contains("admin-only")
+    // Redacted explain: no subject, tenant, request, resource,
+    // roles, policy name, or obligation text; verdict remains.
+    let p2 = Policy.new("secret-policy-name", "tenant-a")
+    let r2 = probe_rule("r1", Effect.Permit)
+    r2.add_obligation(Obligation.new("notify", "owner-secret@example.com"))
+    p2.add_rule(r2)
+    let principal2 = must_subject(AuthenticatedSubject.new(
+        "john.doe@example.com", "tenant-a", one_role("viewer")))
+    let snapshot2 = must_resource(
+        ResourceSnapshot.new("tenant-a", "docs/john-doe-ssn-123"))
+    let d2 = p2.evaluate_at(
+        Request.new(principal2, "doc:read", snapshot2, ServerContext.new()),
+        Evaluation.new("req-secret-1", 1000, 60))
+    let redacted = d2.explain_redacted()
+    assert redacted.contains("decision: permit")
+    assert !redacted.contains("john.doe@example.com")
+    assert !redacted.contains("docs/john-doe-ssn-123")
+    assert !redacted.contains("req-secret-1")
+    assert !redacted.contains("tenant-a")
+    assert !redacted.contains("secret-policy-name")
+    assert !redacted.contains("owner-secret@example.com")
+    assert !redacted.contains("viewer")
+    // Internal explain still carries the audit account.
+    assert d2.explain().contains("john.doe@example.com")
+}
+
+test "hardening r5: condition numeric overflow and NaN-like forms refused" {
+    // Every non-i64-integer numeric form is refused at load,
+    // never saturated, wrapped, truncated, or read as a float.
+    for v in ["9223372036854775808", "-9223372036854775809",
+              "1e999", "1E2", "100.0", "1e-3", "NaN", "Infinity",
+              "-Infinity", "+1", ".5", "01", "0x10", "1_000",
+              "\"NaN\"", "null", "{}"] {
+        let text = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.level\",\"op\":\"gt\",\"value\":${v}}]}]}"
+        assert parse_policy_json(text) is .Err(_)
+    }
+    // Exact integers past f64 precision round-trip exactly.
+    let exact = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.level\",\"op\":\"eq\",\"value\":9007199254740993}]}]}"
+    match parse_policy_json(exact) {
+        .Ok(p) => assert policy_to_json(p).contains("9007199254740993"),
+        .Err(_) => assert false,
+    }
+    // Ordered comparisons at both i64 extremes, no wrap.
+    let hi = Vec.new<Attr>()
+    hi.push(attr_int("env.level", 9223372036854775807))
+    assert condition_holds(cond_gte("env.level", 9223372036854775807), hi)
+    assert !condition_holds(cond_gt("env.level", 9223372036854775807), hi)
+    assert condition_holds(cond_gt("env.level", -9223372036854775808), hi)
+    let lo = Vec.new<Attr>()
+    lo.push(attr_int("env.level", -9223372036854775808))
+    assert condition_holds(cond_lte("env.level", -9223372036854775808), lo)
+    assert !condition_holds(cond_lt("env.level", -9223372036854775808), lo)
+    assert condition_holds(cond_eq_int("env.level", -9223372036854775808), lo)
+    // A string "NaN" attribute never satisfies an integer deny
+    // comparison by type confusion; the deny fails closed.
+    let p = Policy.new("docs", "tenant-a")
+    p.add_rule(probe_rule("allow", Effect.Permit))
+    let deny = probe_rule("block", Effect.Deny)
+    deny.add_condition(cond_gt("env.level", 5))
+    p.add_rule(deny)
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    let context = ServerContext.new()
+    assert context.set_attr(attr_str("env.level", "NaN")).is_empty()
+    let d = p.evaluate(
+        Request.new(principal, "doc:read", snapshot, context))
+    assert d.is_deny()
+    assert d.matched_denies.contains("block")
+}
+
+test "hardening r5: json duplicate keys every level and depth boundary" {
+    // Escaped duplicates at root, condition, obligation, roles.
+    for text in [
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"tenant\\u005fid\":\"tenant-b\",\"rules\":[]}",
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.mfa\",\"op\":\"eq\",\"value\":true,\"val\\u0075e\":false}]}]}",
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"obligations\":[{\"kind\":\"log\",\"detail\":\"a\",\"det\\u0061il\":\"b\"}]}]}",
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{\"a\":[\"b\"],\"\\u0061\":[\"c\"]},\"rules\":[]}",
+    ] {
+        assert parse_policy_json(text) is .Err(_)
+    }
+    // Brackets inside a string are not nesting.
+    let brackets = ""
+    let bi: u64 = 0
+    loop {
+        if bi >= 200 { break }
+        brackets.push("[")
+        bi = bi + 1
+    }
+    assert parse_policy_json(
+        "{\"name\":\"${brackets}\",\"tenant_id\":\"tenant-a\",\"rules\":[]}")
+        is .Ok(_)
+    // Depth past the cap is refused by the pre-parse scan with
+    // the depth error, not by parser recursion.
+    let inner = ""
+    let i: u64 = 0
+    loop {
+        if i >= 60 { break }
+        inner.push("[")
+        i = i + 1
+    }
+    loop {
+        if i == 0 { break }
+        inner.push("]")
+        i = i - 1
+    }
+    let deep = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.level\",\"op\":\"gt\",\"value\":${inner}}]}]}"
+    match parse_policy_json(deep) {
+        .Ok(_) => assert false,
+        .Err(m) => assert m.contains("nested deeper"),
+    }
+}
+
+test "hardening r5: json duplicate role parents deduplicated" {
+    // Duplicate parents are a semantic alias: same edges and
+    // fingerprint as the deduplicated document, and the parser
+    // must not pay inherit's edge scan per duplicate.
+    let dup = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{\"admin\":[\"editor\",\"editor\",\"editor\",\"viewer\",\"editor\"]},\"rules\":[]}"
+    let single = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{\"admin\":[\"editor\",\"viewer\"]},\"rules\":[]}"
+    match parse_policy_json(dup) {
+        .Ok(p) => {
+            assert p.role_edges.len() == 2
+            match parse_policy_json(single) {
+                .Ok(q) => assert p.fingerprint() == q.fingerprint(),
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    // Many roles each repeating one parent: edges stay at the
+    // distinct count, document still loads.
+    let roles_json = ""
+    let ri: u64 = 0
+    loop {
+        if ri >= 64 { break }
+        if ri > 0 { roles_json.push(",") }
+        roles_json.push("\"r${ri}\":[")
+        let pj: u64 = 0
+        loop {
+            if pj >= 200 { break }
+            if pj > 0 { roles_json.push(",") }
+            roles_json.push("\"p\"")
+            pj = pj + 1
+        }
+        roles_json.push("]")
+        ri = ri + 1
+    }
+    match parse_policy_json(
+        "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{${roles_json}},\"rules\":[]}") {
+        .Ok(p) => assert p.role_edges.len() == 64,
+        .Err(_) => assert false,
+    }
+}
+
+test "hardening r5: obligation discharge expiry dedup and bounded error" {
+    let p = Policy.new("docs", "tenant-a")
+    let r = probe_rule("r1", Effect.Permit)
+    r.add_obligation(Obligation.new("log", "access"))
+    r.add_obligation(Obligation.new("log", "access"))
+    r.add_obligation(Obligation.new("step-up", ""))
+    p.add_rule(r)
+    let d = p.evaluate_at(
+        probe_request("viewer", "doc:read", "docs/spec"),
+        Evaluation.new("req-1", 1000, 60))
+    // Duplicate obligation on the winning rule discharges once.
+    assert d.obligations.len() == 2
+    // Wrong discharge changes nothing at all.
+    assert !d.discharge("log", "wrong").is_empty()
+    assert d.obligations.len() == 2
+    assert d.discharged_obligations.is_empty()
+    // Empty-detail obligation discharges by exact empty detail.
+    assert d.discharge("step-up", "").is_empty()
+    assert !d.is_permit_at(1059)
+    assert d.discharge("log", "access").is_empty()
+    assert d.is_permit_at(1059)
+    // Discharge recorded, expiry still decides: no revival at
+    // or after expires_at, and plain is_permit never applies
+    // to a time-bound decision.
+    assert !d.is_permit_at(1060)
+    assert !d.is_permit()
+    // Oversized refused kind/detail cannot bloat the error.
+    let huge = ""
+    let i: u64 = 0
+    loop {
+        if i >= 100000 { break }
+        huge.push("k")
+        i = i + 1
+    }
+    let err = d.discharge(huge, huge)
+    assert !err.is_empty()
+    assert err.len() < 256
+    assert err.contains("<oversized>")
+}
+
+test "hardening r5: expiry boundary signed bound and overflow edge" {
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    let signed = must_sign(d)
+    // [evaluated_at, expires_at): both edges exact, signed too.
+    assert signed.is_permit_at("key-2026-01", signing_key(), 1000)
+    assert signed.is_permit_at("key-2026-01", signing_key(), 1599)
+    assert !signed.is_permit_at("key-2026-01", signing_key(), 1600)
+    assert !signed.is_permit_at("key-2026-01", signing_key(), 999)
+    assert d.is_expired_at(1600)
+    assert !d.is_expired_at(1599)
+    // A floor at expires_at can never pass; a floor at
+    // evaluated_at passes (rollback stop, not replay stop).
+    let floor_expiry = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1599)
+        .with_not_before(1600)
+    assert !signed.is_permit_bound(
+        "key-2026-01", signing_key(), p, floor_expiry)
+    // Expiry arithmetic at the i64 edge: evaluated_at + ttl
+    // exactly at i64 max is fresh until, not at, expiry; one
+    // second later the binding itself is refused.
+    let p2 = Policy.new("docs", "tenant-a")
+    p2.add_rule(probe_rule("r1", Effect.Permit))
+    let edge = p2.evaluate_at(
+        probe_request("viewer", "doc:read", "docs/spec"),
+        Evaluation.new("req-edge", 9223372036854775807 - 60, 60))
+    assert edge.expires_at() == 9223372036854775807
+    assert edge.is_permit_at(9223372036854775807 - 1)
+    assert !edge.is_permit_at(9223372036854775807)
+    assert edge.is_expired_at(9223372036854775807)
+    let overflow = p2.evaluate_at(
+        probe_request("viewer", "doc:read", "docs/spec"),
+        Evaluation.new("req-edge", 9223372036854775807 - 59, 60))
+    assert overflow.is_deny()
+    assert overflow.reason().contains("expiry overflows")
+    // Untimed decisions are neither fresh nor expired.
+    let untimed = p2.evaluate(probe_request("viewer", "doc:read", "docs/spec"))
+    assert !untimed.is_fresh_at(1000)
+    assert !untimed.is_expired_at(999999999)
+    assert !untimed.is_permit_at(1000)
+}
+
+// ---------- r6: spent-request store, inherit_many ----------
+
+priv fn must_store(capacity: u64) -> SpentRequestStore {
+    match SpentRequestStore.new(capacity) {
+        .Ok(s) => s,
+        .Err(_) => SpentRequestStore.with_default_capacity(),
+    }
+}
+
+test "r6 spent: signed permit claims once, replay refused" {
+    let p = signing_policy()
+    let signed = must_sign(discharged_permit(p))
+    let expect = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1200)
+    let store = must_store(4)
+    assert store.len() == 0
+    assert store.capacity() == 4
+    assert !store.is_spent("tenant-a", "req-42", 1200)
+    assert store.claim_signed_permit(
+        signed, "key-2026-01", signing_key(), p, expect)
+    assert store.len() == 1
+    assert store.is_spent("tenant-a", "req-42", 1200)
+    // The stateless bound gate still passes on replay; the
+    // spent record is what refuses the second act.
+    assert signed.is_permit_bound("key-2026-01", signing_key(), p, expect)
+    assert !store.claim_signed_permit(
+        signed, "key-2026-01", signing_key(), p, expect)
+    // Re-signing the same decision under another key id is a
+    // different signature but the same spent request.
+    let resigned = match signed.decision().sign(
+        "key-2026-02", signing_key()) {
+        .Ok(s) => s,
+        .Err(_) => signed.clone(),
+    }
+    assert resigned.signature() != signed.signature()
+    assert resigned.is_permit_bound("key-2026-02", signing_key(), p, expect)
+    assert !store.claim_signed_permit(
+        resigned, "key-2026-02", signing_key(), p, expect)
+    // The same request id in another tenant is a different record.
+    assert store.claim("tenant-b", "req-42", 1600, 1200)
+    assert store.len() == 2
+}
+
+test "r6 spent: refused presentation does not burn the claim" {
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    let signed = must_sign(d)
+    let expect = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1200)
+    let store = must_store(4)
+    // Expired presentation first: no record, no floor poison.
+    let expired = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1600)
+    assert !store.claim_signed_permit(
+        signed, "key-2026-01", signing_key(), p, expired)
+    // Tampered signature, wrong key, wrong expectation, wrong
+    // stated tenant: all refused, none burns the request.
+    let forged = SignedDecision.from_parts(
+        d, signed.key_id(),
+        "v1:key-2026-01:0000000000000000000000000000000000000000000000000000000000000000")
+    assert !store.claim_signed_permit(
+        forged, "key-2026-01", signing_key(), p, expect)
+    assert !store.claim_signed_permit(
+        signed, "key-2026-01", other_signing_key(), p, expect)
+    let wrong = DecisionExpectation.new(
+        "req-42", "mallory", "doc:read", "docs/spec", 1200)
+    assert !store.claim_signed_permit(
+        signed, "key-2026-01", signing_key(), p, wrong)
+    assert !store.claim_signed_permit(
+        signed, "key-2026-01", signing_key(), p,
+        expect.with_tenant_id("tenant-b"))
+    // Signed but obligation-pending, and a signed deny, never claim.
+    let pending = must_sign(p.evaluate_at(
+        p2_request("editor"), Evaluation.new("req-42", 1000, 600)))
+    assert !store.claim_signed_permit(
+        pending, "key-2026-01", signing_key(), p, expect)
+    let denied = must_sign(p.evaluate_at(
+        p2_request("nobody"), Evaluation.new("req-42", 1000, 600)))
+    assert denied.verify("key-2026-01", signing_key())
+    assert !store.claim_signed_permit(
+        denied, "key-2026-01", signing_key(), p, expect)
+    assert store.len() == 0
+    // The legitimate presentation still claims, exactly once.
+    assert store.claim_signed_permit(
+        signed, "key-2026-01", signing_key(), p,
+        expect.with_tenant_id("tenant-a"))
+    assert !store.claim_signed_permit(
+        signed, "key-2026-01", signing_key(), p, expect)
+}
+
+test "r6 spent: reissued request id stays spent past first expiry" {
+    let p = signing_policy()
+    let signed = must_sign(discharged_permit(p))
+    let store = must_store(4)
+    let expect = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1200)
+    assert store.claim_signed_permit(
+        signed, "key-2026-01", signing_key(), p, expect)
+    // Same request id re-evaluated later with a longer window
+    // (expires 2000): refused now, and the refusal extends the
+    // record so it is still refused after the first expiry.
+    let reissued_decision = p.evaluate_at(
+        p2_request("editor"), Evaluation.new("req-42", 1400, 600))
+    assert reissued_decision.discharge("step-up", "mfa").is_empty()
+    assert reissued_decision.discharge("log", "access").is_empty()
+    let reissued = must_sign(reissued_decision)
+    let at_1500 = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1500)
+    assert reissued.is_permit_bound(
+        "key-2026-01", signing_key(), p, at_1500)
+    assert !store.claim_signed_permit(
+        reissued, "key-2026-01", signing_key(), p, at_1500)
+    let at_1700 = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1700)
+    assert reissued.is_permit_bound(
+        "key-2026-01", signing_key(), p, at_1700)
+    assert !store.claim_signed_permit(
+        reissued, "key-2026-01", signing_key(), p, at_1700)
+    assert store.is_spent("tenant-a", "req-42", 1999)
+    assert !store.is_spent("tenant-a", "req-42", 2000)
+}
+
+test "r6 spent: full store fails closed, expiry prune frees" {
+    let store = must_store(2)
+    assert store.claim("tenant-a", "req-a", 1600, 1200)
+    assert store.claim("tenant-a", "req-b", 1300, 1200)
+    // Full of unexpired records: a new claim is refused and
+    // nothing is evicted to make room.
+    assert !store.claim("tenant-a", "req-c", 1600, 1250)
+    assert store.len() == 2
+    assert store.is_spent("tenant-a", "req-a", 1250)
+    assert store.is_spent("tenant-a", "req-b", 1250)
+    assert !store.is_spent("tenant-a", "req-c", 1250)
+    // At req-b's expiry the full-store claim prunes it and lands.
+    assert store.claim("tenant-a", "req-c", 1900, 1300)
+    assert store.len() == 2
+    assert !store.is_spent("tenant-a", "req-b", 1300)
+    // Re-claiming an expired record replaces it even when full.
+    assert store.claim("tenant-a", "req-a", 2200, 1600)
+    assert store.len() == 2
+    assert !store.claim("tenant-a", "req-a", 2200, 1600)
+}
+
+test "r6 spent: prune boundaries and rolled-back clock" {
+    let store = must_store(4)
+    assert store.claim("tenant-a", "req-a", 1600, 1200)
+    assert store.prune(1599) == 0
+    assert store.is_spent("tenant-a", "req-a", 1599)
+    assert store.prune(1600) == 1
+    assert store.len() == 0
+    assert store.prune(1600) == 0
+    // The floor is now 1600: earlier claims/prunes fail closed.
+    assert !store.claim("tenant-a", "req-b", 2200, 1500)
+    assert store.prune(1500) == 0
+    assert store.is_spent("tenant-a", "req-b", 1500)
+    assert store.claim("tenant-a", "req-b", 2200, 1600)
+    // Pruning ahead of the real clock removes the record but
+    // raises the floor, so the spent request cannot reopen.
+    assert store.prune(3000) == 1
+    assert !store.claim("tenant-a", "req-b", 2200, 1700)
+    assert store.claim("tenant-a", "req-c", 3600, 3000)
+}
+
+test "r6 spent: malformed claims and capacity fail closed" {
+    assert SpentRequestStore.new(0) is .Err(_)
+    assert SpentRequestStore.new(max_spent_requests() + 1) is .Err(_)
+    assert SpentRequestStore.new(max_spent_requests()) is .Ok(_)
+    let fallback = SpentRequestStore.with_default_capacity()
+    assert fallback.capacity() == default_spent_request_capacity()
+    assert fallback.len() == 0
+    let store = must_store(4)
+    assert !store.claim("", "req-a", 1600, 1200)
+    assert !store.claim("Tenant A", "req-a", 1600, 1200)
+    assert !store.claim("tenant-a", "", 1600, 1200)
+    assert !store.claim("tenant-a", "req a", 1600, 1200)
+    let huge = ""
+    let i: u64 = 0
+    loop {
+        if i >= 129 { break }
+        huge.push("r")
+        i = i + 1
+    }
+    assert !store.claim("tenant-a", huge, 1600, 1200)
+    assert !store.claim("tenant-a", "req-a", 1600, 0)
+    assert !store.claim("tenant-a", "req-a", 1600, -1)
+    assert !store.claim("tenant-a", "req-a", 1200, 1200)
+    assert !store.claim("tenant-a", "req-a", 1199, 1200)
+    assert !store.claim(
+        "tenant-a", "req-a", 1200 + max_decision_ttl_seconds() + 1, 1200)
+    assert !store.claim(
+        "tenant-a", "req-a", 9223372036854775807, 1200)
+    assert store.len() == 0
+    // is_spent cannot prove "not spent" for malformed input.
+    assert store.is_spent("", "req-a", 1200)
+    assert store.is_spent("tenant-a", "", 1200)
+    assert store.is_spent("tenant-a", "req-a", 0)
+    // Exactly the maximum ttl is claimable.
+    assert store.claim(
+        "tenant-a", "req-a", 1200 + max_decision_ttl_seconds(), 1200)
+    // Length-prefixed keys cannot alias across the tenant /
+    // request boundary.
+    assert store.claim("ab", "c", 1600, 1200)
+    assert store.claim("a", "bc", 1600, 1200)
+    // A hand-built invalid store fails closed on every path.
+    let broken = SpentRequestStore {
+        capacity: 0, entries: Map.new<str, i64>(), floor: 0 }
+    assert !broken.claim("tenant-a", "req-a", 1600, 1200)
+    assert broken.is_spent("tenant-a", "req-a", 1200)
+    assert broken.prune(1600) == 0
+}
+
+test "r6 spent: clone forks the record (documented limit)" {
+    // A clone is a second authoritative record only if the
+    // caller treats it as one: each fork claims once. Pin the
+    // limit so it is never mistaken for shared state.
+    let store = must_store(4)
+    let fork = store.clone()
+    assert store.claim("tenant-a", "req-a", 1600, 1200)
+    assert fork.claim("tenant-a", "req-a", 1600, 1200)
+    assert !store.claim("tenant-a", "req-a", 1600, 1200)
+    assert !fork.claim("tenant-a", "req-a", 1600, 1200)
+}
+
+test "r6 inherit_many: same policy as sequential inherit" {
+    let sequential = Policy.new("docs", "tenant-a")
+    sequential.inherit("admin", "editor")
+    sequential.inherit("editor", "viewer")
+    sequential.inherit("admin", "viewer")
+    sequential.inherit("admin", "editor")
+    let batch = Policy.new("docs", "tenant-a")
+    batch.inherit("admin", "editor")
+    let edges = Vec.new<RoleEdge>()
+    edges.push(RoleEdge { role: "editor", inherits: "viewer" })
+    edges.push(RoleEdge { role: "admin", inherits: "viewer" })
+    // Duplicates against existing edges and within the batch.
+    edges.push(RoleEdge { role: "admin", inherits: "editor" })
+    edges.push(RoleEdge { role: "editor", inherits: "viewer" })
+    assert batch.inherit_many(edges).is_empty()
+    assert batch.role_edges.len() == sequential.role_edges.len()
+    assert batch.fingerprint() == sequential.fingerprint()
+    assert batch.effective_roles(one_role("admin")).len() == 3
+    // Empty batch is a no-op success.
+    assert batch.inherit_many(Vec.new<RoleEdge>()).is_empty()
+    assert batch.role_edges.len() == 3
+    // Cycles and self-edges are added like inherit adds them;
+    // validate/effective_roles refuse the policy.
+    let cyclic = Policy.new("docs", "tenant-a")
+    let cycle = Vec.new<RoleEdge>()
+    cycle.push(RoleEdge { role: "a", inherits: "b" })
+    cycle.push(RoleEdge { role: "b", inherits: "a" })
+    cycle.push(RoleEdge { role: "solo", inherits: "solo" })
+    assert cyclic.inherit_many(cycle).is_empty()
+    assert cyclic.role_edges.len() == 3
+    assert !cyclic.validate().is_empty()
+    assert cyclic.effective_roles(one_role("a")).is_empty()
+}
+
+test "r6 inherit_many: invalid batch refused atomically" {
+    let p = Policy.new("docs", "tenant-a")
+    p.inherit("admin", "editor")
+    let bad = Vec.new<RoleEdge>()
+    bad.push(RoleEdge { role: "editor", inherits: "viewer" })
+    bad.push(RoleEdge { role: "*", inherits: "viewer" })
+    assert !p.inherit_many(bad).is_empty()
+    assert p.role_edges.len() == 1
+    let huge = ""
+    let i: u64 = 0
+    loop {
+        if i >= 129 { break }
+        huge.push("r")
+        i = i + 1
+    }
+    let oversized = Vec.new<RoleEdge>()
+    oversized.push(RoleEdge { role: huge.clone(), inherits: "viewer" })
+    assert !p.inherit_many(oversized).is_empty()
+    assert p.role_edges.len() == 1
+    // Batch larger than the edge cap: refused whole.
+    let many = Vec.new<RoleEdge>()
+    let j: u64 = 0
+    loop {
+        if j > max_role_edges() { break }
+        many.push(RoleEdge {
+            role: "role-${j}", inherits: "parent-${j}" })
+        j = j + 1
+    }
+    assert !p.inherit_many(many).is_empty()
+    assert p.role_edges.len() == 1
+    // A policy already carrying an invalid edge (direct push)
+    // refuses the batch instead of keying megabyte names.
+    let dirty = Policy.new("docs", "tenant-a")
+    dirty.role_edges.push(RoleEdge { role: huge.clone(), inherits: "viewer" })
+    let clean = Vec.new<RoleEdge>()
+    clean.push(RoleEdge { role: "admin", inherits: "editor" })
+    assert !dirty.inherit_many(clean).is_empty()
+    assert dirty.role_edges.len() == 1
+    // Two in-cap batches can still total past the cap, exactly
+    // as sequential inherit can; validate refuses, and further
+    // batches are refused.
+    let big = Policy.new("docs", "tenant-a")
+    let first = Vec.new<RoleEdge>()
+    let k: u64 = 0
+    loop {
+        if k >= 600 { break }
+        first.push(RoleEdge {
+            role: "a-${k}", inherits: "b-${k}" })
+        k = k + 1
+    }
+    assert big.inherit_many(first).is_empty()
+    let second = Vec.new<RoleEdge>()
+    let m: u64 = 0
+    loop {
+        if m >= 600 { break }
+        second.push(RoleEdge {
+            role: "c-${m}", inherits: "d-${m}" })
+        m = m + 1
+    }
+    assert big.inherit_many(second).is_empty()
+    assert big.role_edges.len() == 1200
+    assert !big.validate().is_empty()
+    assert !big.inherit_many(clean).is_empty()
+    assert big.role_edges.len() == 1200
+}
+
+// ---------- r7: spent floor on duplicate, weak key, inherit alias ----------
+
+test "r7 spent: refused duplicate still raises the time floor" {
+    let p = signing_policy()
+    let signed = must_sign(discharged_permit(p))
+    let store = must_store(4)
+    let at_1200 = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1200)
+    assert store.claim_signed_permit(
+        signed, "key-2026-01", signing_key(), p, at_1200)
+    // A verified replay at 1500 is refused, but the store has
+    // now observed 1500: rolling the clock back to 1400 must
+    // not let a different permit (evaluated 1300, expired in
+    // real time at 1900 only by the rolled-back clock's say-so
+    // would still be fresh) claim as if 1500 never happened.
+    let at_1500 = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1500)
+    assert !store.claim_signed_permit(
+        signed, "key-2026-01", signing_key(), p, at_1500)
+    let other_decision = p.evaluate_at(
+        p2_request("editor"), Evaluation.new("req-43", 1300, 600))
+    assert other_decision.discharge("step-up", "mfa").is_empty()
+    assert other_decision.discharge("log", "access").is_empty()
+    let other = must_sign(other_decision)
+    let rolled_back = DecisionExpectation.new(
+        "req-43", "ana", "doc:read", "docs/spec", 1400)
+    assert other.is_permit_bound(
+        "key-2026-01", signing_key(), p, rolled_back)
+    assert !store.claim_signed_permit(
+        other, "key-2026-01", signing_key(), p, rolled_back)
+    assert store.is_spent("tenant-a", "req-43", 1400)
+    // At the observed floor the same permit still claims once:
+    // the duplicate raised the floor, it did not poison it.
+    let at_floor = DecisionExpectation.new(
+        "req-43", "ana", "doc:read", "docs/spec", 1500)
+    assert store.claim_signed_permit(
+        other, "key-2026-01", signing_key(), p, at_floor)
+    // Raw claim: a well-formed duplicate floors the same way,
+    // with or without an expiry extension.
+    let raw = must_store(4)
+    assert raw.claim("tenant-a", "req-a", 1600, 1200)
+    assert !raw.claim("tenant-a", "req-a", 2000, 1500)
+    assert !raw.claim("tenant-a", "req-b", 1900, 1400)
+    assert raw.claim("tenant-a", "req-b", 1900, 1500)
+    assert !raw.claim("tenant-a", "req-a", 2000, 1500)
+    assert !raw.claim("tenant-a", "req-c", 1900, 1499)
+}
+
+test "r7 signing: near-placeholder keys refused" {
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    // 31 repeated bytes plus one different byte, an "ab" repeat,
+    // and a repeated password all pass a repeated-byte check
+    // while carrying almost no entropy; fewer than nine
+    // distinct byte values is refused as a placeholder pattern.
+    let near_flat = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 31 { break }
+        near_flat.push(97)
+        i = i + 1
+    }
+    near_flat.push(98)
+    assert d.sign("key-2026-01", near_flat) is .Err(_)
+    let ab = std.bytes.of_str("abababababababababababababababab")
+    assert d.sign("key-2026-01", ab) is .Err(_)
+    let password = std.bytes.of_str("passwordpasswordpasswordpassword")
+    assert d.sign("key-2026-01", password) is .Err(_)
+    let eight = std.bytes.of_str("abcdefgh")
+    let eight_key = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= 4 { break }
+        for b in eight { eight_key.push(b) }
+        j = j + 1
+    }
+    assert d.sign("key-2026-01", eight_key) is .Err(_)
+    // Verification refuses the same keys, so a permit signed
+    // under one before this check cannot verify under it now.
+    let signed = must_sign(d)
+    assert !signed.verify("key-2026-01", ab)
+    assert !signed.verify("key-2026-01", near_flat)
+    // Nine distinct byte values is the stated boundary; this
+    // pins the threshold, it is not an entropy proof.
+    let nine_key = Vec.new<u8>()
+    let k: u64 = 0
+    loop {
+        if k >= 32 { break }
+        nine_key.push((97 + k % 9).to_u8())
+        k = k + 1
+    }
+    assert d.sign("key-2026-01", nine_key) is .Ok(_)
+}
+
+test "r7 inherit_many: separator-bearing roles cannot alias edges" {
+    // Length-prefixed edge keys: moving a colon/digit boundary
+    // between role and parent is a different edge, never a
+    // duplicate of the first.
+    let p = Policy.new("docs", "tenant-a")
+    let edges = Vec.new<RoleEdge>()
+    edges.push(RoleEdge { role: "2:ab", inherits: "c" })
+    edges.push(RoleEdge { role: "2:a", inherits: "bc" })
+    edges.push(RoleEdge { role: "a", inherits: "b:c" })
+    edges.push(RoleEdge { role: "a:b", inherits: "c" })
+    assert p.inherit_many(edges).is_empty()
+    assert p.role_edges.len() == 4
+    assert p.effective_roles(one_role("2:ab")).len() == 2
+    assert p.effective_roles(one_role("2:a")).len() == 2
+    assert p.effective_roles(one_role("a")).len() == 2
+    assert p.effective_roles(one_role("a:b")).len() == 2
+    // Re-adding the same batch adds nothing.
+    assert p.inherit_many(edges).is_empty()
+    assert p.role_edges.len() == 4
+}
+
+test "audit: exists false type mismatch utf8 slicing" {
+    // exists:false in JSON and hand-built exists with a non-true
+    // value are refused, never inverted or ignored.
+    let text = "{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"r\",\"effect\":\"deny\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.mfa\",\"op\":\"exists\",\"value\":false}]}]}"
+    assert parse_policy_json(text) is .Err(_)
+    let p = Policy.new("docs", "tenant-a")
+    let r = p2_rule("r1", Effect.Deny)
+    r.add_condition(Condition.new(
+        "env.mfa", Op.Exists, AttrValue.Bool { v: false }))
+    p.add_rule(r)
+    assert !p.validate().is_empty()
+    // Operator/value type mismatch is invalid policy, so a deny
+    // can never be silently dead.
+    let q = Policy.new("docs", "tenant-a")
+    let deny = p2_rule("block", Effect.Deny)
+    deny.add_condition(Condition.new(
+        "env.level", Op.Gt, AttrValue.Str { v: "5" }))
+    q.add_rule(deny)
+    assert !q.validate().is_empty()
+    // UTF-8: escaping, pattern matching, and JSON round-trip
+    // never slice inside a multibyte character.
+    assert audit_escape("ané-政策-😀") == "ané-政策-😀"
+    assert pattern_match("docs/政策/*", "docs/政策/spec")
+    assert !pattern_match("docs/政策/*", "docs/政/spec")
+    assert pattern_match("doc:é:*", "doc:é:read")
+    let uni = Policy.new("docs", "tenant-a")
+    let rule = p2_rule("allow", Effect.Permit)
+    rule.add_condition(cond_eq_str("subject.dept", "政策-😀"))
+    uni.add_rule(rule)
+    assert uni.validate().is_empty()
+    let encoded = policy_to_json(uni)
+    assert !encoded.is_empty()
+    assert parse_policy_json(encoded) is .Ok(_)
 }

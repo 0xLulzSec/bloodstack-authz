@@ -23,14 +23,47 @@ namespace bloodstack_authz
 // holds. An empty selector matches nothing (fail closed); "*" is the
 // explicit wildcard. A condition over an attribute the request does
 // not carry is false for every operator, including "ne": absence is
-// never evidence.
+// never evidence. An attribute present with the wrong type is
+// different: on a permit rule the condition does not hold, and on a
+// selector-matching deny rule the deny applies anyway (fail
+// closed), so swapping resource.frozen from Bool true to the
+// string "true" cannot disable a deny and let a permit win.
 //
 // Obligations ride on rules. A decision carries the obligations of
 // the winning side only (deny rules for a rule-driven Deny, permit
 // rules for a Permit, none for a default Deny), deduplicated by
-// kind and detail. The caller must discharge every obligation before
-// acting on the decision; an obligation that cannot be discharged
-// means the action must not proceed.
+// kind and detail. Pending obligations gate the decision:
+// is_permit is false while any obligation is undischarged, and the
+// caller records each discharge with Decision.discharge after
+// actually performing it (step-up, redaction, logging, ...). An
+// obligation that cannot be discharged means the action must not
+// proceed.
+//
+// Decisions are bound to the policy that produced them: they carry
+// the policy version and a fingerprint of its canonical form.
+// evaluate_at additionally binds a decision to a caller-supplied
+// request id, evaluation timestamp, and short expiry; such a
+// time-bound decision is actionable only through is_permit_at /
+// is_permit_for, never through the plain is_permit check, so a
+// stale decision or one from a superseded policy version cannot
+// be replayed by checking the wrong predicate. The engine itself
+// reads no clock: timestamps are caller-supplied unix seconds.
+//
+// A decision that must cross a trust boundary (another service, a
+// queue, a stored record handed back later) can be signed with
+// Decision.sign: HMAC-SHA256 (std.crypto) over a canonical,
+// length-prefixed payload covering every decision field, with a
+// caller-supplied key and key id. Verification is fail-closed and
+// constant-time, and SignedDecision.is_permit_bound additionally
+// binds the permit to the expected request, subject, action,
+// resource, active policy, and a caller-held monotonic time floor.
+// Signing is additive: unsigned decisions keep their semantics,
+// and a signature proves the decision was not altered after the
+// key holder signed it, not that the key holder was honest. A
+// signature also does not make a permit single-use:
+// SpentRequestStore is the bounded, fail-closed spent-request
+// record for that (claim_signed_permit verifies first, then
+// claims, so a refused presentation never burns the request).
 //
 // Tenant isolation and attribute provenance are part of the model,
 // not caller convention. Every policy, authenticated subject,
@@ -62,7 +95,13 @@ pub enum Op {
     Eq
     Ne
     In
+    // Set membership only: the attribute must be a StrSet holding
+    // the value as an exact element. Never substring matching, so
+    // a group named "notadmin" does not satisfy contains "admin".
     Contains
+    // Explicit substring matching over a Str attribute, named for
+    // what it is so it is never chosen by accident for membership.
+    Substring
     Gt
     Gte
     Lt
@@ -112,14 +151,20 @@ pub struct RoleEdge {
 pub struct Policy {
     pub name: str
     tenant: str
+    // Monotonic policy version, starting at 1. Bump it on every
+    // policy change so decisions issued under an older version are
+    // recognisably stale (see Decision.is_current_for).
+    version: u64
     pub rules: Vec<Rule>
     pub role_edges: Vec<RoleEdge>
 }
 
-// The authenticated principal. Fields are private: code outside this
-// package cannot build one with a struct literal or mutate it, only
-// through AuthenticatedSubject.new, which the authentication layer
-// calls after verifying credentials. It carries the subject id, the
+// The authenticated principal. Fields are private and the only
+// intended constructor is AuthenticatedSubject.new, which the
+// authentication layer calls after verifying credentials.
+// (Toolchain 0.0.28 does not enforce field privacy across
+// packages - verified - so this is discipline against untrusted
+// data and accidental merges, not against host code.) It carries the subject id, the
 // tenant the subject authenticated into, the subject's roles in that
 // tenant, and subject.* attributes from the identity store.
 pub struct AuthenticatedSubject {
@@ -158,21 +203,270 @@ pub struct TraceEntry {
     pub detail: str
 }
 
+// Fields are private and read through the Decision.* accessors;
+// the only intended mutation is discharging obligations by
+// name. Honest limit, verified against toolchain 0.0.28 from a
+// separate package: Blood does not enforce field privacy, so
+// host code can still read, assign, or literal-build a Decision
+// (clear obligations, extend expiry, copy a fingerprint). The
+// private fields are API discipline against accidental edits,
+// not a forgery proof against the host program - the same host
+// can call AuthenticatedSubject.new. A decision that must cross
+// a trust boundary must be signed (Decision.sign) and verified
+// (SignedDecision.verify / is_permit_bound) with a key the
+// altering party does not hold; never deserialise an unsigned
+// decision from untrusted input and act on it.
 pub struct Decision {
-    pub effect: Effect
-    pub reason: str
-    pub policy_name: str
+    effect: Effect
+    reason: str
+    policy_name: str
+    tenant_id: str
+    policy_tenant_id: str
+    // Version and fingerprint of the exact policy evaluated, so an
+    // auditor (or is_current_for) can tell which policy decided.
+    policy_version: u64
+    policy_fingerprint: str
+    // Caller-supplied binding from evaluate_at; empty/zero for a
+    // plain evaluate. expires_at is exclusive: the decision is
+    // fresh for evaluated_at <= now < expires_at.
+    request_id: str
+    evaluated_at: i64
+    expires_at: i64
+    subject: str
+    action: str
+    resource: str
+    effective_roles: Vec<str>
+    matched_permits: Vec<str>
+    matched_denies: Vec<str>
+    // Obligations still to discharge. is_permit stays false while
+    // this is non-empty; Decision.discharge moves each performed
+    // obligation into discharged_obligations.
+    obligations: Vec<Obligation>
+    discharged_obligations: Vec<Obligation>
+    trace: Vec<TraceEntry>
+}
+
+// Caller-supplied evaluation binding for evaluate_at: which
+// request this is, when it is being evaluated (unix seconds), and
+// how long the resulting decision may be acted on.
+pub struct Evaluation {
+    pub request_id: str
+    pub evaluated_at: i64
+    pub ttl_seconds: i64
+    // Build the per-rule trace. On by default; turn it off on hot
+    // paths where only the verdict and obligations are consumed,
+    // so no trace strings are built for any rule.
+    pub trace: bool
+}
+
+pub fn Evaluation.new(request_id: str, evaluated_at: i64, ttl_seconds: i64) -> Evaluation {
+    Evaluation {
+        request_id: request_id.clone(),
+        evaluated_at: evaluated_at,
+        ttl_seconds: ttl_seconds,
+        trace: true,
+    }
+}
+
+pub fn Evaluation.without_trace(
+    request_id: str,
+    evaluated_at: i64,
+    ttl_seconds: i64,
+) -> Evaluation {
+    Evaluation {
+        request_id: request_id.clone(),
+        evaluated_at: evaluated_at,
+        ttl_seconds: ttl_seconds,
+        trace: false,
+    }
+}
+
+// A decision plus its HMAC-SHA256 signature (see Decision.sign).
+// Fields are private with read-only accessors; as everywhere in
+// this package that is discipline, not a barrier (Blood 0.0.28
+// does not enforce field privacy) - the signature is the barrier:
+// altering the decision, the key id, or the signature after
+// signing makes verification fail. Transport the decision fields
+// and the signature string together; the receiving side rebuilds
+// the SignedDecision only through SignedDecision.from_parts,
+// which validates nothing by itself - call verify (or
+// is_permit_bound) before acting on it, every time.
+pub struct SignedDecision {
+    decision: Decision
+    key_id: str
+    signature: str
+}
+
+// Bounded record of request ids already acted on, so a signed
+// permit is single-use instead of replayable inside its window.
+// One authoritative instance must guard a permit: the store is a
+// value, so a clone forks the spent set (each fork can claim the
+// same request once), and separate processes/replicas each need
+// the same external atomic record this type models in-process.
+// Serialise access to the instance; there is no locking here.
+// Fields are private discipline only (Blood 0.0.28 does not
+// enforce field privacy): host code that rewrites entries or the
+// floor is outside the model, exactly as with Decision fields,
+// and every claim revalidates capacity and entry count so a
+// hand-built over-cap store fails closed instead of claiming.
+pub struct SpentRequestStore {
+    capacity: u64
+    // Length-prefixed "tenant_len:tenant + request_id" -> the
+    // permit expiry (exclusive) the claim is remembered until.
+    entries: Map<str, i64>
+    // Highest now a claim or prune has observed, including a
+    // refused duplicate claim (a verified replay still proves
+    // the clock reached that now). A later claim/prune below
+    // it is a rolled-back clock and
+    // fails closed; pruning with a future now therefore turns
+    // into refusal, never into a reopened replay window.
+    floor: i64
+}
+
+// What the verifier expects a signed permit to be for, checked
+// exactly by SignedDecision.is_permit_bound: the request being
+// served, the subject/action/resource being authorised, the
+// verifier's current time, and a monotonic floor (not_before):
+// the highest time the verifier has already observed or accepted
+// a decision at. A decision evaluated before the floor, or
+// checked at a now below the floor (a rolled-back clock), is
+// refused even if it is still inside its validity window.
+// not_before 0 means no floor. The floor only helps if the
+// caller persists it monotonically; this package is stateless
+// and stores nothing.
+pub struct DecisionExpectation {
+    pub request_id: str
+    // Tenant the verifier is serving, when it states one (see
+    // DecisionExpectation.with_tenant_id). Empty means the
+    // expectation carries no tenant claim and the active-policy
+    // argument alone binds the tenant, as before; a stated
+    // tenant must match the decision and the active policy
+    // exactly, so a verifier that was handed the wrong tenant's
+    // policy object is refused instead of silently serving
+    // that tenant's permit.
     pub tenant_id: str
-    pub policy_tenant_id: str
     pub subject: str
     pub action: str
     pub resource: str
-    pub effective_roles: Vec<str>
-    pub matched_permits: Vec<str>
-    pub matched_denies: Vec<str>
-    pub obligations: Vec<Obligation>
-    pub trace: Vec<TraceEntry>
+    pub now: i64
+    pub not_before: i64
 }
+
+pub fn DecisionExpectation.new(
+    request_id: str,
+    subject: str,
+    action: str,
+    resource: str,
+    now: i64,
+) -> DecisionExpectation {
+    DecisionExpectation {
+        request_id: request_id.clone(),
+        tenant_id: "",
+        subject: subject.clone(),
+        action: action.clone(),
+        resource: resource.clone(),
+        now: now,
+        not_before: 0,
+    }
+}
+
+// Expectation that also names the tenant being served. Prefer
+// this (or with_tenant_id) at a trust boundary: the tenant is
+// then checked against the decision and the active policy, not
+// inferred from whichever policy object was passed in.
+pub fn DecisionExpectation.new_with_tenant(
+    request_id: str,
+    tenant_id: str,
+    subject: str,
+    action: str,
+    resource: str,
+    now: i64,
+) -> DecisionExpectation {
+    DecisionExpectation.new(request_id, subject, action, resource, now)
+        .with_tenant_id(tenant_id)
+}
+
+pub fn DecisionExpectation.with_tenant_id(
+    e: DecisionExpectation,
+    tenant_id: str,
+) -> DecisionExpectation {
+    DecisionExpectation {
+        request_id: e.request_id.clone(),
+        tenant_id: tenant_id.clone(),
+        subject: e.subject.clone(),
+        action: e.action.clone(),
+        resource: e.resource.clone(),
+        now: e.now,
+        not_before: e.not_before,
+    }
+}
+
+pub fn DecisionExpectation.with_not_before(
+    e: DecisionExpectation,
+    not_before: i64,
+) -> DecisionExpectation {
+    DecisionExpectation {
+        request_id: e.request_id.clone(),
+        tenant_id: e.tenant_id.clone(),
+        subject: e.subject.clone(),
+        action: e.action.clone(),
+        resource: e.resource.clone(),
+        now: e.now,
+        not_before: not_before,
+    }
+}
+
+// ---------- resource caps ----------
+//
+// Hard bounds on policy and request size, enforced by validate,
+// evaluate, the builders, and the JSON parser, so a hostile or
+// generated policy cannot make evaluation, validation, or the
+// trace grow without limit. A policy over a cap is invalid and
+// permits nothing; it is never truncated into a smaller policy.
+
+pub fn max_rules() -> u64 { 1024 }
+pub fn max_conditions_per_rule() -> u64 { 64 }
+pub fn max_total_conditions() -> u64 { 4096 }
+pub fn max_selectors_per_rule() -> u64 { 128 }
+pub fn max_obligations_per_rule() -> u64 { 32 }
+pub fn max_role_edges() -> u64 { 1024 }
+pub fn max_total_obligations() -> u64 { 4096 }
+pub fn max_total_selectors() -> u64 { 16384 }
+pub fn max_subject_roles() -> u64 { 128 }
+pub fn max_attrs_per_source() -> u64 { 128 }
+pub fn max_set_elements() -> u64 { 256 }
+pub fn max_decision_ttl_seconds() -> i64 { 3600 }
+// Longest allowed inheritance chain, in edges. Transitive closure
+// is the point of RBAC, but a chain deeper than this is almost
+// always an accident that quietly hands a junior role a senior
+// role's permits; validate flags it and evaluate denies.
+pub fn max_role_depth() -> u64 { 32 }
+// Deepest nesting accepted in a policy JSON document. The schema
+// itself nests about six levels; anything far beyond that is a
+// hostile document aimed at the parser, refused before parsing.
+pub fn max_json_depth() -> u64 { 64 }
+// Signing keys are caller-supplied raw bytes: at least 256 bits
+// of CSPRNG/KMS material, at most 512 bytes so a mistakenly
+// passed document is refused instead of hashed as a "key".
+pub fn min_signing_key_bytes() -> u64 { 32 }
+pub fn max_signing_key_bytes() -> u64 { 512 }
+// Largest canonical policy document the fingerprint will hash
+// (and policy_to_json will emit). The count caps alone still
+// allow a validated policy whose canonical form is hundreds of
+// megabytes (1024 rules of maximal selectors, conditions, and
+// obligations); past this budget the fingerprint is "" and
+// policy_to_json is "", fail-closed, instead of building and
+// sorting an unbounded document on every evaluate.
+pub fn max_canonical_policy_bytes() -> u64 { 4000000 }
+// Largest canonical decision payload Decision.sign will MAC.
+pub fn max_decision_payload_bytes() -> u64 { 1000000 }
+// Spent-request store bounds. Keys are at most a 128-byte tenant
+// plus a 128-byte request id, so even the maximum store is a
+// bounded, deliberate memory budget; a full store refuses new
+// claims (fail closed) instead of evicting an unexpired claim
+// and reopening its replay window.
+pub fn max_spent_requests() -> u64 { 65536 }
+pub fn default_spent_request_capacity() -> u64 { 16384 }
 
 // ---------- names ----------
 
@@ -189,6 +483,7 @@ pub fn op_name(op: Op) -> str {
         Op.Ne => "ne",
         Op.In => "in",
         Op.Contains => "contains",
+        Op.Substring => "substring",
         Op.Gt => "gt",
         Op.Gte => "gte",
         Op.Lt => "lt",
@@ -203,6 +498,7 @@ pub fn parse_op(name: str) -> Option<Op> {
     if name == "ne" { return .Some(Op.Ne) }
     if name == "in" { return .Some(Op.In) }
     if name == "contains" { return .Some(Op.Contains) }
+    if name == "substring" { return .Some(Op.Substring) }
     if name == "gt" { return .Some(Op.Gt) }
     if name == "gte" { return .Some(Op.Gte) }
     if name == "lt" { return .Some(Op.Lt) }
@@ -210,6 +506,72 @@ pub fn parse_op(name: str) -> Option<Op> {
     if name == "prefix" { return .Some(Op.Prefix) }
     if name == "exists" { return .Some(Op.Exists) }
     .None
+}
+
+// Escape a value for one-line audit output: backslash, newline,
+// carriage return, tab, other C0/DEL controls, and Unicode bidi /
+// zero-width controls that could visually reorder or hide text in
+// a log. Every field explain interpolates passes through here, so
+// a crafted subject, attribute value, or rule id cannot forge an
+// extra audit line such as a second "decision: permit".
+pub fn audit_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        // UTF-8 encodings of U+200B..U+200F, U+202A..U+202E,
+        // U+2066..U+2069, and U+FEFF (byte order mark).
+        if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 128
+            && ((s.byte(i + 2) >= 139 && s.byte(i + 2) <= 143)
+                || (s.byte(i + 2) >= 170 && s.byte(i + 2) <= 174)) {
+            out.push("<bidi-control>")
+            i = i + 3
+            continue
+        }
+        if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 129
+            && s.byte(i + 2) >= 166 && s.byte(i + 2) <= 169 {
+            out.push("<bidi-control>")
+            i = i + 3
+            continue
+        }
+        if b == 239 && i + 2 < s.len() && s.byte(i + 1) == 187
+            && s.byte(i + 2) == 191 {
+            out.push("<bom>")
+            i = i + 3
+            continue
+        }
+        if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b < 32 || b == 127 {
+            let hex = "0123456789abcdef"
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        } else if b < 128 {
+            out.push(s[i..i + 1])
+            i = i + 1
+            continue
+        } else {
+            // Copy the whole UTF-8 sequence: slicing a single byte
+            // of a multibyte character traps on the boundary.
+            let width: u64 = if b >= 240 { 4 } else if b >= 224 { 3 } else { 2 }
+            if i + width > s.len() { width = s.len() - i }
+            out.push(s[i..i + width])
+            i = i + width
+            continue
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn escaped_join(values: Vec<str>, separator: str) -> str {
+    let parts = Vec.new<str>()
+    for v in values { parts.push(audit_escape(v)) }
+    std.text.join(parts, separator)
 }
 
 pub fn value_text(value: AttrValue) -> str {
@@ -233,6 +595,53 @@ fn has_control(s: str) -> bool {
         if i >= s.len() { break }
         let b = s.byte(i)
         if b < 32 || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Unicode format characters and non-ASCII spaces: zero-width and
+// bidi controls, word joiners, soft hyphen, BOM, NBSP and the
+// other space separators. Matching is byte-exact, so "admin" with
+// a trailing zero-width space is a different role that merely
+// looks identical in a log or admin UI; identifiers refuse these
+// outright instead of relying on every reader to spot them.
+fn has_invisible(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 194 && i + 1 < s.len()
+            && (s.byte(i + 1) == 160 || s.byte(i + 1) == 173) {
+            return true
+        }
+        if b == 216 && i + 1 < s.len() && s.byte(i + 1) == 156 {
+            return true
+        }
+        if b == 225 && i + 2 < s.len() && s.byte(i + 1) == 160
+            && s.byte(i + 2) == 142 {
+            return true
+        }
+        if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 128
+            && ((s.byte(i + 2) >= 128 && s.byte(i + 2) <= 143)
+                || (s.byte(i + 2) >= 168 && s.byte(i + 2) <= 175)) {
+            return true
+        }
+        if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 129
+            && ((s.byte(i + 2) >= 159 && s.byte(i + 2) <= 164)
+                || (s.byte(i + 2) >= 166 && s.byte(i + 2) <= 175)) {
+            return true
+        }
+        if b == 227 && i + 2 < s.len() && s.byte(i + 1) == 128
+            && s.byte(i + 2) == 128 {
+            return true
+        }
+        if b == 239 && i + 2 < s.len()
+            && ((s.byte(i + 1) == 187 && s.byte(i + 2) == 191)
+                || (s.byte(i + 1) == 191
+                    && s.byte(i + 2) >= 185 && s.byte(i + 2) <= 187)) {
+            return true
+        }
         i = i + 1
     }
     false
@@ -267,7 +676,9 @@ pub fn valid_tenant_id(tenant_id: str) -> bool {
 fn subject_error(subject: str) -> str {
     if subject.is_empty() { return "subject is empty" }
     if subject.len() > 256 { return "subject is too long" }
-    if has_control(subject) { return "subject contains control characters" }
+    if has_control(subject) || has_invisible(subject) {
+        return "subject contains control or invisible characters"
+    }
     if subject.starts_with(" ") || subject.ends_with(" ") {
         return "subject has leading or trailing whitespace"
     }
@@ -279,9 +690,11 @@ fn subject_error(subject: str) -> str {
 fn role_error(role: str) -> str {
     if role.is_empty() { return "role is empty" }
     if role.len() > 128 { return "role is too long" }
-    if role == "*" { return "role * is a wildcard selector, not a held role" }
-    if has_control(role) || role.contains(" ") {
-        return "role contains whitespace or control characters"
+    if role.contains("*") {
+        return "role contains a wildcard; * is a selector, not a held role"
+    }
+    if has_control(role) || has_invisible(role) || role.contains(" ") {
+        return "role contains whitespace, control, or invisible characters"
     }
     ""
 }
@@ -289,8 +702,8 @@ fn role_error(role: str) -> str {
 fn action_error(action: str) -> str {
     if action.is_empty() { return "action is empty" }
     if action.len() > 256 { return "action is too long" }
-    if has_control(action) || action.contains(" ") {
-        return "action contains whitespace or control characters"
+    if has_control(action) || has_invisible(action) || action.contains(" ") {
+        return "action contains whitespace, control, or invisible characters"
     }
     if action.contains("*") { return "action contains a wildcard" }
     ""
@@ -302,8 +715,8 @@ fn action_error(action: str) -> str {
 fn resource_error(resource: str) -> str {
     if resource.is_empty() { return "resource is empty" }
     if resource.len() > 512 { return "resource is too long" }
-    if has_control(resource) || resource.contains(" ") {
-        return "resource contains whitespace or control characters"
+    if has_control(resource) || has_invisible(resource) || resource.contains(" ") {
+        return "resource contains whitespace, control, or invisible characters"
     }
     if resource.contains("\\") { return "resource contains a backslash" }
     if resource.contains("*") { return "resource contains a wildcard" }
@@ -313,7 +726,11 @@ fn resource_error(resource: str) -> str {
     }
     if resource.contains("%2e") || resource.contains("%2E")
         || resource.contains("%2f") || resource.contains("%2F")
-        || resource.contains("%5c") || resource.contains("%5C") {
+        || resource.contains("%5c") || resource.contains("%5C")
+        || resource.contains("%25") {
+        // %25 is an encoded percent: a downstream decoder run
+        // twice turns %252e/%252f back into a dot or separator
+        // this check already refused once-encoded.
         return "resource contains a percent-encoded separator or dot"
     }
     let start: u64 = 0
@@ -341,14 +758,15 @@ fn is_reserved_attr(key: str) -> bool {
 // and resource.* exist; anything else (user.*, context.*, a bare
 // name) has no trusted source and is rejected.
 fn attr_key_error(key: str) -> str {
+    if key.len() > 128 { return "attribute key is too long" }
     let suffix = ""
     if key.starts_with("subject.") { suffix = key[8..key.len()] }
     else if key.starts_with("env.") { suffix = key[4..key.len()] }
     else if key.starts_with("resource.") { suffix = key[9..key.len()] }
-    else { return "attribute ${key} is outside the subject/env/resource namespaces" }
-    if suffix.is_empty() { return "attribute ${key} has an empty name" }
+    else { return "attribute ${bounded_label(key)} is outside the subject/env/resource namespaces" }
+    if suffix.is_empty() { return "attribute ${bounded_label(key)} has an empty name" }
     if suffix.starts_with(".") || suffix.ends_with(".") || suffix.contains("..") {
-        return "attribute ${key} has a malformed name"
+        return "attribute ${bounded_label(key)} has a malformed name"
     }
     let i: u64 = 0
     loop {
@@ -356,28 +774,57 @@ fn attr_key_error(key: str) -> str {
         let b = suffix.byte(i)
         let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
             || b == 95 || b == 45 || b == 46
-        if !ok { return "attribute ${key} has a character outside [a-z0-9_.-]" }
+        if !ok { return "attribute ${bounded_label(key)} has a character outside [a-z0-9_.-]" }
         i = i + 1
     }
     ""
 }
 
+// Attribute values are bounded too: an unbounded string or set
+// would otherwise flow into condition checks and the trace.
+fn attr_value_error(value: AttrValue) -> str {
+    match value {
+        AttrValue.Str { v } => {
+            if v.len() > 4096 { return "attribute string value is too long" }
+            ""
+        },
+        AttrValue.StrSet { v } => {
+            if v.len() > max_set_elements() {
+                return "attribute set value has too many elements"
+            }
+            for element in v {
+                if element.len() > 256 {
+                    return "attribute set element is too long"
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
 // One source's attribute list: every key inside the source's
-// namespace, no reserved keys, no duplicates.
+// namespace, no reserved keys, no duplicates, bounded in count
+// and value size.
 fn source_attrs_error(attrs: Vec<Attr>, source_prefix: str) -> str {
+    if attrs.len() > max_attrs_per_source() {
+        return "too many attributes from the ${source_prefix} source"
+    }
     let seen = Vec.new<str>()
     for a in attrs {
         let key_problem = attr_key_error(a.key)
         if !key_problem.is_empty() { return key_problem }
         if !a.key.starts_with(source_prefix) {
-            return "attribute ${a.key} does not belong to the ${source_prefix} source"
+            return "attribute ${audit_escape(a.key)} does not belong to the ${source_prefix} source"
         }
         if is_reserved_attr(a.key) {
-            return "attribute ${a.key} is reserved and set by the engine"
+            return "attribute ${audit_escape(a.key)} is reserved and set by the engine"
         }
         if seen.contains(a.key) {
-            return "duplicate attribute ${a.key}"
+            return "duplicate attribute ${audit_escape(a.key)}"
         }
+        let value_problem = attr_value_error(a.value)
+        if !value_problem.is_empty() { return value_problem }
         seen.push(a.key.clone())
     }
     ""
@@ -389,10 +836,23 @@ fn set_source_attr(attrs: Vec<Attr>, attr: Attr, source_prefix: str) -> Result<V
     let key_problem = attr_key_error(attr.key)
     if !key_problem.is_empty() { return .Err(key_problem) }
     if !attr.key.starts_with(source_prefix) {
-        return .Err("attribute ${attr.key} does not belong to the ${source_prefix} source")
+        return .Err("attribute ${audit_escape(attr.key)} does not belong to the ${source_prefix} source")
     }
     if is_reserved_attr(attr.key) {
-        return .Err("attribute ${attr.key} is reserved and set by the engine")
+        return .Err("attribute ${audit_escape(attr.key)} is reserved and set by the engine")
+    }
+    let value_problem = attr_value_error(attr.value)
+    if !value_problem.is_empty() { return .Err(value_problem) }
+    if attrs.len() >= max_attrs_per_source() {
+        // Replacing an existing key at the cap is fine; growing
+        // past it is not.
+        let replacing = false
+        for a in attrs {
+            if a.key == attr.key { replacing = true }
+        }
+        if !replacing {
+            return .Err("too many attributes from the ${source_prefix} source")
+        }
     }
     let kept = Vec.new<Attr>()
     for a in attrs {
@@ -444,8 +904,16 @@ pub fn cond_in(attr: str, values: Vec<str>) -> Condition {
     Condition.new(attr, Op.In, AttrValue.StrSet { v: values.clone() })
 }
 
+// Set membership: holds only when the attribute is a string set
+// containing value as an exact element.
 pub fn cond_contains(attr: str, value: str) -> Condition {
     Condition.new(attr, Op.Contains, AttrValue.Str { v: value.clone() })
+}
+
+// Explicit substring match over a string attribute. Prefer
+// cond_contains over a set attribute for group/membership tests.
+pub fn cond_substring(attr: str, value: str) -> Condition {
+    Condition.new(attr, Op.Substring, AttrValue.Str { v: value.clone() })
 }
 
 pub fn cond_gt(attr: str, value: i64) -> Condition {
@@ -516,9 +984,14 @@ pub fn Rule.add_obligation(mut r: Rule, obligation: Obligation) {
 // tenant id makes the policy invalid: validate reports it and
 // evaluate denies every request against it.
 pub fn Policy.new(name: str, tenant_id: str) -> Policy {
+    Policy.new_with_version(name, tenant_id, 1)
+}
+
+pub fn Policy.new_with_version(name: str, tenant_id: str, version: u64) -> Policy {
     Policy {
         name: name.clone(),
         tenant: tenant_id.clone(),
+        version: version,
         rules: Vec.new<Rule>(),
         role_edges: Vec.new<RoleEdge>(),
     }
@@ -526,16 +999,92 @@ pub fn Policy.new(name: str, tenant_id: str) -> Policy {
 
 pub fn Policy.tenant_id(p: Policy) -> str { p.tenant.clone() }
 
+pub fn Policy.version(p: Policy) -> u64 { p.version }
+
+// Bump the policy version on every change. Returns "" on success;
+// version 0 and any decrease are refused and leave the policy
+// unchanged: the version is monotonic, so rolling it back cannot
+// resurrect decisions issued under a superseded version (a real
+// rollback is a new policy document at a higher version whose
+// rules happen to match the old ones). Setting the current
+// version again is a no-op success.
+pub fn Policy.set_version(mut p: Policy, version: u64) -> str {
+    if version == 0 { return "policy version must be at least 1" }
+    if version < p.version {
+        return "policy version must not decrease"
+    }
+    p.version = version
+    ""
+}
+
 pub fn Policy.add_rule(mut p: Policy, rule: Rule) {
     p.rules.push(rule.clone())
 }
 
 // `role` inherits every permission granted to `parent`, transitively.
+// Deduplication scans the current edge list, so one call costs
+// O(edges) and building a policy edge by edge costs O(edges^2)
+// comparisons (bounded by the 1024-edge cap, but wasteful and
+// unbounded in call count for a caller repeating duplicates).
+// That scan cannot be replaced by a cached index without
+// breaking the public shape: role_edges is a public, mutable
+// field, so callers can push/clear/reassign it behind any index
+// and desynchronise it. Use inherit_many for bulk construction.
 pub fn Policy.inherit(mut p: Policy, role: str, parent: str) {
     for e in p.role_edges {
         if e.role == role && e.inherits == parent { return }
     }
     p.role_edges.push(RoleEdge { role: role.clone(), inherits: parent.clone() })
+}
+
+// Bulk inheritance in O(existing edges + batch): one seen-set
+// over length-prefixed edge keys deduplicates against the
+// current edges and within the batch, preserving first-
+// occurrence order, so the result (edges, fingerprint,
+// evaluation) is exactly what sequential inherit calls would
+// have built. Returns "" on success, else why the whole batch
+// was refused; refusal is atomic and adds nothing. Stricter
+// than inherit by design, because it is the construction path
+// for generated/hostile edge lists: the batch and the current
+// edge list must each be within max_role_edges, and every role
+// name (existing and batched) must be a valid role, so key
+// building never copies megabyte "role names". Cycles,
+// self-edges, and over-depth chains are still added, exactly
+// as inherit adds them; validate/evaluate refuse those policies.
+// A batch that would push the total past the cap is added (and
+// validate then refuses the policy), mirroring inherit.
+pub fn Policy.inherit_many(mut p: Policy, edges: Vec<RoleEdge>) -> str {
+    if edges.len() > max_role_edges() {
+        return "inheritance batch has too many role edges"
+    }
+    if p.role_edges.len() > max_role_edges() {
+        return "policy already has too many role inheritance edges"
+    }
+    for e in edges {
+        if !role_error(e.role).is_empty()
+            || !role_error(e.inherits).is_empty() {
+            return "inheritance batch contains an invalid role"
+        }
+    }
+    let seen = Set.new<str>()
+    for e in p.role_edges {
+        if !role_error(e.role).is_empty()
+            || !role_error(e.inherits).is_empty() {
+            return "policy already contains an invalid role inheritance edge"
+        }
+        seen.insert("${e.role.len()}:${e.role}${e.inherits}")
+    }
+    for e in edges {
+        let key = "${e.role.len()}:${e.role}${e.inherits}"
+        if !seen.contains(key) {
+            seen.insert(key)
+            p.role_edges.push(RoleEdge {
+                role: e.role.clone(),
+                inherits: e.inherits.clone(),
+            })
+        }
+    }
+    ""
 }
 
 // ---------- trusted builders ----------
@@ -559,6 +1108,9 @@ pub fn AuthenticatedSubject.new(
     if !subject_problem.is_empty() { return .Err(subject_problem) }
     let tenant_problem = tenant_id_error(tenant_id)
     if !tenant_problem.is_empty() { return .Err(tenant_problem) }
+    if roles.len() > max_subject_roles() {
+        return .Err("subject has too many roles")
+    }
     let held = Vec.new<str>()
     for role in roles {
         let role_problem = role_error(role)
@@ -589,7 +1141,12 @@ pub fn AuthenticatedSubject.roles(s: AuthenticatedSubject) -> Vec<str> {
 pub fn AuthenticatedSubject.add_role(mut s: AuthenticatedSubject, role: str) -> str {
     let problem = role_error(role)
     if !problem.is_empty() { return problem }
-    if !s.role_names.contains(role) { s.role_names.push(role.clone()) }
+    if !s.role_names.contains(role) {
+        if s.role_names.len() >= max_subject_roles() {
+            return "subject has too many roles"
+        }
+        s.role_names.push(role.clone())
+    }
     ""
 }
 
@@ -710,7 +1267,11 @@ pub fn pattern_match(pattern: str, value: str) -> bool {
     if pattern.is_empty() || value.is_empty() { return false }
     if pattern == "*" { return true }
     if pattern.ends_with("/*") || pattern.ends_with(":*") {
-        return value.starts_with(pattern[0..pattern.len() - 1])
+        // The wildcard segment must match something: "doc:*" does
+        // not match the bare action "doc:" and "docs/*" does not
+        // match "docs/".
+        return value.len() > pattern.len() - 1
+            && value.starts_with(pattern[0..pattern.len() - 1])
     }
     pattern == value
 }
@@ -722,32 +1283,85 @@ fn selector_match(selectors: Vec<str>, value: str) -> bool {
     false
 }
 
-fn role_selector_match(selectors: Vec<str>, effective_roles: Vec<str>) -> bool {
+// Set membership, not a linear scan: a diamond inheritance graph
+// can give a subject over a thousand effective roles and a policy
+// can carry 1024 rules of 128 role selectors, so scanning the role
+// list per selector is ~10^8 string comparisons per evaluate. The
+// caller builds the set once per evaluation.
+fn role_selector_match(
+    selectors: Vec<str>,
+    effective_set: Set<str>,
+    has_roles: bool,
+) -> bool {
     for s in selectors {
-        if s == "*" && !effective_roles.is_empty() { return true }
-        if effective_roles.contains(s) { return true }
+        if s == "*" && has_roles { return true }
+        if effective_set.contains(s) { return true }
     }
     false
 }
 
+fn role_set(roles: Vec<str>) -> Set<str> {
+    let out = Set.new<str>()
+    for r in roles { out.insert(r.clone()) }
+    out
+}
+
 // ---------- role closure ----------
 
-// Least fixed point of the inheritance edges over the given roles.
-// Cycles terminate: a role is added at most once.
+// Least fixed point of the inheritance edges over the given roles,
+// breadth-first with a seen set over an adjacency map built once:
+// work is O(roles + edges), so a diamond graph (width w, depth d,
+// w^d distinct paths) costs its edges, never its paths. Discovery
+// order is the same breadth-first, edge-order order as a per-node
+// edge scan. The helper fails closed exactly where evaluate does:
+// a cyclic, self-looping, over-depth, or invalid-role graph yields
+// no roles at all, never a partial closure a caller could
+// authorise from while validate/evaluate refuse the same policy.
 pub fn Policy.effective_roles(p: Policy, roles: Vec<str>) -> Vec<str> {
-    let out = Vec.new<str>()
-    for r in roles {
-        if !out.contains(r) { out.push(r.clone()) }
+    // Bounded even when called directly on an unvalidated policy:
+    // over-cap input yields no roles (default deny for any caller
+    // deciding from this list) instead of unbounded closure work.
+    // Role names past the validated length cap are refused the
+    // same way: hashing and cloning megabyte "role names" from an
+    // unvalidated policy is exactly the work the cap exists to
+    // prevent, and no validated policy can carry them.
+    if roles.len() > max_subject_roles()
+        || p.role_edges.len() > max_role_edges() {
+        return Vec.new<str>()
     }
+    for r in roles {
+        if !role_error(r).is_empty() { return Vec.new<str>() }
+    }
+    if !role_graph_problem(p).is_empty() { return Vec.new<str>() }
+    let parents = Map.new<str, Vec<str>>()
+    for e in p.role_edges {
+        if !role_error(e.role).is_empty()
+            || !role_error(e.inherits).is_empty() {
+            return Vec.new<str>()
+        }
+        let bucket = parents.lookup(e.role) ?? Vec.new<str>()
+        bucket.push(e.inherits.clone())
+        parents.insert(e.role.clone(), bucket)
+    }
+    let out = Vec.new<str>()
+    let seen = Set.new<str>()
+    for r in roles {
+        if !seen.contains(r) {
+            seen.insert(r.clone())
+            out.push(r.clone())
+        }
+    }
+    let index: u64 = 0
     loop {
-        let grew = false
-        for e in p.role_edges {
-            if out.contains(e.role) && !out.contains(e.inherits) {
-                out.push(e.inherits.clone())
-                grew = true
+        if index >= out.len() { break }
+        let current = out[index].clone()
+        for parent in parents.lookup(current) ?? Vec.new<str>() {
+            if !seen.contains(parent) {
+                seen.insert(parent.clone())
+                out.push(parent.clone())
             }
         }
-        if !grew { break }
+        index = index + 1
     }
     out
 }
@@ -771,12 +1385,20 @@ fn values_equal(a: AttrValue, b: AttrValue) -> bool {
         AttrValue.StrSet { v } => match b {
             AttrValue.StrSet { v: w } => {
                 // True set equality: duplicates collapse, so
-                // [a, a] equals [a] but never [a, b].
+                // [a, a] equals [a] but never [a, b]. Membership
+                // goes through sets, not Vec scans: two maximal
+                // 256-element sets compared per condition across
+                // a maximal policy would otherwise cost
+                // 256^2 string comparisons per condition.
+                let w_set = Set.new<str>()
+                for x in w { w_set.insert(x.clone()) }
+                let v_set = Set.new<str>()
                 for x in v {
-                    if !w.contains(x) { return false }
+                    if !w_set.contains(x) { return false }
+                    v_set.insert(x.clone())
                 }
                 for x in w {
-                    if !v.contains(x) { return false }
+                    if !v_set.contains(x) { return false }
                 }
                 true
             },
@@ -801,7 +1423,13 @@ fn lookup_attr(attrs: Vec<Attr>, key: str) -> Option<AttrValue> {
     .None
 }
 
-// Returns "" when the condition holds, else why it does not.
+// Returns "" when the condition holds, else why it does not. The
+// failure text names the attribute and operator only, never the
+// actual or expected value: trace details end up in logs and
+// support tickets, and an attribute value (owner, department,
+// network zone, a set of group names) is not the decision
+// holder's to learn from a denial. It also keeps detail size
+// bounded no matter how large a set attribute is.
 fn condition_failure(c: Condition, attrs: Vec<Attr>) -> str {
     let found = lookup_attr(attrs, c.attr)
     if found is .None {
@@ -811,50 +1439,61 @@ fn condition_failure(c: Condition, attrs: Vec<Attr>) -> str {
     if c.op is .Exists { return "" }
     if c.op is .Eq {
         if values_equal(actual, c.value) { return "" }
-        return "${c.attr} is ${value_text(actual)}, not ${value_text(c.value)}"
+        return "${c.attr} does not satisfy eq"
     }
     if c.op is .Ne {
         // A type mismatch is false, never "not equal": swapping an
         // attribute's type must not satisfy an exclusion condition.
         if same_type(actual, c.value) && !values_equal(actual, c.value) { return "" }
-        return "${c.attr} is ${value_text(actual)}, not a value of the excluded type differing from ${value_text(c.value)}"
+        return "${c.attr} does not satisfy ne"
     }
     if c.op is .In {
         let ok = match c.value {
             AttrValue.StrSet { v } => match actual {
-                AttrValue.Str { v: s } => v.contains(s),
+                AttrValue.Str { v: t } => !t.is_empty() && v.contains(t),
                 _ => false,
             },
             _ => false,
         }
         if ok { return "" }
-        return "${c.attr} is ${value_text(actual)}, outside ${value_text(c.value)}"
+        return "${c.attr} does not satisfy in"
     }
     if c.op is .Contains {
+        // Membership only, exact element of a string set. A Str
+        // attribute is a type mismatch here, never substring
+        // matching: "notadmin" must not satisfy contains "admin",
+        // and an empty needle is never a member.
         let ok = match actual {
             AttrValue.StrSet { v } => match c.value {
-                AttrValue.Str { v: s } => v.contains(s),
-                _ => false,
-            },
-            AttrValue.Str { v } => match c.value {
-                AttrValue.Str { v: s } => v.contains(s),
+                AttrValue.Str { v: t } => !t.is_empty() && v.contains(t),
                 _ => false,
             },
             _ => false,
         }
         if ok { return "" }
-        return "${c.attr} does not contain ${value_text(c.value)}"
+        return "${c.attr} does not satisfy contains"
+    }
+    if c.op is .Substring {
+        let ok = match actual {
+            AttrValue.Str { v } => match c.value {
+                AttrValue.Str { v: t } => !t.is_empty() && v.contains(t),
+                _ => false,
+            },
+            _ => false,
+        }
+        if ok { return "" }
+        return "${c.attr} does not satisfy substring"
     }
     if c.op is .Prefix {
         let ok = match actual {
             AttrValue.Str { v } => match c.value {
-                AttrValue.Str { v: s } => v.starts_with(s),
+                AttrValue.Str { v: t } => !t.is_empty() && v.starts_with(t),
                 _ => false,
             },
             _ => false,
         }
         if ok { return "" }
-        return "${c.attr} is ${value_text(actual)}, without prefix ${value_text(c.value)}"
+        return "${c.attr} does not satisfy prefix"
     }
     // Ordered comparisons are integer-only; other types never hold.
     // Compared directly, never by subtraction, so i64 extremes
@@ -867,7 +1506,7 @@ fn condition_failure(c: Condition, attrs: Vec<Attr>) -> str {
         _ => false,
     }
     if !comparable {
-        return "${c.attr} is ${value_text(actual)}, not an integer comparable to ${value_text(c.value)}"
+        return "${c.attr} does not satisfy ${op_name(c.op)}"
     }
     let left = match actual { AttrValue.Int { v } => v, _ => 0 }
     let right = match c.value { AttrValue.Int { v } => v, _ => 0 }
@@ -879,31 +1518,323 @@ fn condition_failure(c: Condition, attrs: Vec<Attr>) -> str {
         _ => false,
     }
     if ok { return "" }
-    "${c.attr} is ${value_text(actual)}, failing ${op_name(c.op)} ${value_text(c.value)}"
+    "${c.attr} does not satisfy ${op_name(c.op)}"
+}
+
+// True when the attribute is present but its type cannot be the
+// type the operator/value pair compares: eq/ne against another
+// type, an ordered comparison against a non-integer, contains
+// against a non-set, and so on. Absence is not a mismatch (and
+// exists accepts every type). On a permit rule a mismatch simply
+// does not hold; on a selector-matching deny rule it must not
+// silently disable the deny - resource.frozen arriving as the
+// string "true" instead of Bool true is a data-integrity error,
+// not evidence the resource is unfrozen - so evaluate treats
+// such a deny as applicable (fail closed, obligations included).
+fn condition_type_mismatch(c: Condition, attrs: Vec<Attr>) -> bool {
+    let found = lookup_attr(attrs, c.attr)
+    if found is .None { return false }
+    let actual = found ?? AttrValue.Bool { v: false }
+    if c.op is .Exists { return false }
+    if c.op is .Eq || c.op is .Ne {
+        return !same_type(actual, c.value)
+    }
+    if c.op is .In {
+        return match actual { AttrValue.Str { v: _ } => false, _ => true }
+    }
+    if c.op is .Contains {
+        return match actual { AttrValue.StrSet { v: _ } => false, _ => true }
+    }
+    if c.op is .Substring || c.op is .Prefix {
+        return match actual { AttrValue.Str { v: _ } => false, _ => true }
+    }
+    match actual { AttrValue.Int { v: _ } => false, _ => true }
+}
+
+fn selectors_match(
+    rule: Rule,
+    request: Request,
+    effective_set: Set<str>,
+    has_roles: bool,
+) -> bool {
+    role_selector_match(rule.roles, effective_set, has_roles)
+        && selector_match(rule.actions, request.action_name)
+        && selector_match(
+            rule.resources, request.resource_snapshot.resource_id)
+}
+
+// Length of s as json_escape will emit it (without the quotes):
+// controls expand to \u00XX, quote and backslash double. The
+// canonical byte budget is charged at escaped length, so a
+// condition value full of control characters cannot expand a
+// small-looking policy into a many-megabyte canonical document.
+fn json_escaped_len(s: str) -> u64 {
+    // A single string past the whole budget needs no scan.
+    if s.len() > max_canonical_policy_bytes() {
+        return max_canonical_policy_bytes() + 1
+    }
+    let total: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 && b != 10 && b != 13 && b != 9 {
+            total = total + 6
+        } else if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+            total = total + 2
+        } else {
+            total = total + 1
+        }
+        i = i + 1
+    }
+    total
+}
+
+// Why this policy has no canonical form, or "" when it does.
+// Canonicalisation deduplicates and reorders, which is safe only
+// for collections whose duplicates/order carry no meaning. Two
+// shapes would alias a different (invalid) policy onto a valid
+// one's fingerprint and are refused instead: duplicate rule ids
+// (two identical rules would fingerprint as one), and an exists
+// condition carrying a non-canonical value (the canonical form
+// omits the exists value, so any value would alias the real
+// exists). A canonical document over the byte budget is refused
+// the same way. Callers must already have applied the count caps;
+// this walk is linear in the policy's own size and stops as soon
+// as the budget is exceeded.
+fn canonical_policy_problem(p: Policy) -> str {
+    let budget = max_canonical_policy_bytes()
+    let total: u64 = 256 + json_escaped_len(p.name)
+        + json_escaped_len(p.tenant)
+    if total > budget { return "canonical policy is too large" }
+    for e in p.role_edges {
+        total = total + json_escaped_len(e.role)
+            + json_escaped_len(e.inherits) + 16
+        if total > budget { return "canonical policy is too large" }
+    }
+    let ids = Set.new<str>()
+    for rule in p.rules {
+        if ids.contains(rule.id) {
+            return "duplicate rule id has no canonical form"
+        }
+        ids.insert(rule.id.clone())
+        total = total + json_escaped_len(rule.id) + 128
+        for selector in rule.roles {
+            total = total + json_escaped_len(selector) + 8
+        }
+        for selector in rule.actions {
+            total = total + json_escaped_len(selector) + 8
+        }
+        for selector in rule.resources {
+            total = total + json_escaped_len(selector) + 8
+        }
+        if total > budget { return "canonical policy is too large" }
+        for c in rule.conditions {
+            if c.op is .Exists {
+                let canonical = match c.value {
+                    AttrValue.Bool { v } => v,
+                    _ => false,
+                }
+                if !canonical {
+                    return "exists condition with a value has no canonical form"
+                }
+            }
+            total = total + json_escaped_len(c.attr) + 64
+            let value_len = match c.value {
+                AttrValue.Str { v } => json_escaped_len(v),
+                AttrValue.StrSet { v } => {
+                    let sum: u64 = 0
+                    for element in v {
+                        if element.is_empty() || element.len() > 256 {
+                            sum = budget + 1
+                        } else {
+                            sum = sum + json_escaped_len(element) + 8
+                        }
+                        if sum > budget { break }
+                    }
+                    sum
+                },
+                _ => 24,
+            }
+            total = total + value_len
+            if total > budget { return "canonical policy is too large" }
+        }
+        for o in rule.obligations {
+            total = total + json_escaped_len(o.kind)
+                + json_escaped_len(o.detail) + 32
+            if total > budget { return "canonical policy is too large" }
+        }
+    }
+    ""
+}
+
+// Fingerprint of the policy's canonical form (name, tenant,
+// version, role edges, rules with conditions and obligations):
+// SHA-256, lowercase hex, over a canonical JSON rendering in
+// which rule order, selector order, condition order, obligation
+// order, role-edge order, set-element order, and duplicates do
+// not matter, because none of them change what the policy
+// decides. Two policies that decide identically therefore share
+// a fingerprint, and two that differ anywhere decision-relevant
+// differ in the hash. String bytes are hashed exactly as
+// matched: no whitespace trimming and no Unicode normalization,
+// so a name in NFC and the same name in NFD are different
+// policies here just as they are different selectors at
+// evaluation time. This is a binding/audit fingerprint, not a
+// signature - a caller who can rewrite a decision can recompute
+// it, so it detects staleness and policy drift, not forgery by
+// the host program; Decision.sign is the forgery barrier. The
+// fingerprint binds decision semantics, not document bytes:
+// whitespace, key order, string escape forms (\u0069 for i),
+// -0 for 0, an empty roles object, and duplicate selectors,
+// conditions, obligations, or role edges all fingerprint as the
+// policy they decide as. Do not use it as a raw-document hash.
+// Returns "" for a policy over the size caps, over the canonical
+// byte budget, with duplicate rule ids, or with an exists
+// condition carrying a value, rather than serialising an
+// unbounded or aliasing document just to hash it.
+pub fn Policy.fingerprint(p: Policy) -> str {
+    if p.rules.len() > max_rules() || p.role_edges.len() > max_role_edges() {
+        return ""
+    }
+    if p.name.len() > 256 || p.tenant.len() > 128 { return "" }
+    for e in p.role_edges {
+        if e.role.len() > 128 || e.inherits.len() > 128 { return "" }
+    }
+    let total_obligations: u64 = 0
+    let total_selectors: u64 = 0
+    let total_conditions: u64 = 0
+    for rule in p.rules {
+        total_obligations = total_obligations + rule.obligations.len()
+        total_conditions = total_conditions + rule.conditions.len()
+        total_selectors = total_selectors + rule.roles.len()
+            + rule.actions.len() + rule.resources.len()
+        if total_obligations > max_total_obligations()
+            || total_conditions > max_total_conditions()
+            || total_selectors > max_total_selectors() {
+            return ""
+        }
+        for selector in rule.roles {
+            if selector.len() > 514 { return "" }
+        }
+        for selector in rule.actions {
+            if selector.len() > 514 { return "" }
+        }
+        for selector in rule.resources {
+            if selector.len() > 514 { return "" }
+        }
+        if rule.id.len() > 128
+            || rule.roles.len() > max_selectors_per_rule()
+            || rule.actions.len() > max_selectors_per_rule()
+            || rule.resources.len() > max_selectors_per_rule()
+            || rule.conditions.len() > max_conditions_per_rule()
+            || rule.obligations.len() > max_obligations_per_rule() {
+            return ""
+        }
+        for c in rule.conditions {
+            if c.attr.len() > 128 { return "" }
+            let too_big = match c.value {
+                AttrValue.Str { v } => v.len() > 1024,
+                AttrValue.StrSet { v } => v.len() > max_set_elements(),
+                _ => false,
+            }
+            if too_big { return "" }
+        }
+        for o in rule.obligations {
+            if o.kind.len() > 128 || o.detail.len() > 512 { return "" }
+        }
+    }
+    if !canonical_policy_problem(p).is_empty() { return "" }
+    sha256_hex(canonical_policy_json(p))
 }
 
 // ---------- evaluation ----------
 
+// Applicability only, building no strings: the hot path when the
+// caller opted out of the trace.
+fn rule_applicable(
+    rule: Rule,
+    request: Request,
+    effective_set: Set<str>,
+    has_roles: bool,
+    attrs: Vec<Attr>,
+) -> bool {
+    if !selectors_match(rule, request, effective_set, has_roles) {
+        return false
+    }
+    if rule.effect is .Deny {
+        for c in rule.conditions {
+            if condition_type_mismatch(c, attrs) { return true }
+        }
+    }
+    for c in rule.conditions {
+        if !condition_failure(c, attrs).is_empty() { return false }
+    }
+    true
+}
+
+// At most eight entries spelled out, the rest counted: a rule may
+// carry 128 selectors and a subject over a thousand effective
+// roles, and the trace must not grow with either.
+fn bounded_join(values: Vec<str>) -> str {
+    let shown = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= values.len() || i >= 8 { break }
+        shown.push(values[i].clone())
+        i = i + 1
+    }
+    if values.len() > 8 {
+        return "${std.text.join(shown, ", ")}, +${values.len() - 8} more"
+    }
+    std.text.join(shown, ", ")
+}
+
+// Trace details name the policy side only (selectors, condition
+// attribute and operator), never the request's actual effective
+// roles, action, or resource id: a resource id or a group name
+// is often itself personal data, and trace details end up in
+// logs and support tickets the decision holder may read. The
+// decision accessors and explain() still carry the actual
+// values for the internal audit surface.
 fn rule_trace(
     rule: Rule,
     request: Request,
     effective_roles: Vec<str>,
+    effective_set: Set<str>,
     attrs: Vec<Attr>,
 ) -> TraceEntry {
     let failures = Vec.new<str>()
-    if !role_selector_match(rule.roles, effective_roles) {
-        failures.push("role selector [${std.text.join(rule.roles, ", ")}] does not match effective roles [${std.text.join(effective_roles, ", ")}]")
+    let selector_failures: u64 = 0
+    if !role_selector_match(
+        rule.roles, effective_set, !effective_roles.is_empty()) {
+        selector_failures = selector_failures + 1
+        failures.push("role selector [${bounded_join(rule.roles)}] does not match effective roles")
     }
     if !selector_match(rule.actions, request.action_name) {
-        failures.push("action selector [${std.text.join(rule.actions, ", ")}] does not match ${request.action_name}")
+        selector_failures = selector_failures + 1
+        failures.push("action selector [${bounded_join(rule.actions)}] does not match")
     }
     if !selector_match(rule.resources, request.resource_snapshot.resource_id) {
-        failures.push("resource selector [${std.text.join(rule.resources, ", ")}] does not match ${request.resource_snapshot.resource_id}")
+        selector_failures = selector_failures + 1
+        failures.push("resource selector [${bounded_join(rule.resources)}] does not match")
+    }
+    if rule.effect is .Deny && selector_failures == 0 {
+        for c in rule.conditions {
+            if condition_type_mismatch(c, attrs) {
+                return TraceEntry {
+                    rule_id: rule.id.clone(),
+                    effect: rule.effect,
+                    applicable: true,
+                    detail: "condition ${c.attr} ${op_name(c.op)}: attribute type mismatch; deny fails closed",
+                }
+            }
+        }
     }
     for c in rule.conditions {
         let failure = condition_failure(c, attrs)
         if !failure.is_empty() {
-            failures.push("condition ${c.attr} ${op_name(c.op)} ${value_text(c.value)}: ${failure}")
+            failures.push("condition ${c.attr} ${op_name(c.op)}: ${failure}")
         }
     }
     if failures.is_empty() {
@@ -927,15 +1858,16 @@ fn rule_trace(
 // leak its obligations into the decision.
 fn collect_obligations(winning: Vec<Rule>) -> Vec<Obligation> {
     let out = Vec.new<Obligation>()
+    let seen = Set.new<str>()
     for rule in winning {
         for o in rule.obligations {
-            let seen = false
-            for existing in out {
-                if existing.kind == o.kind && existing.detail == o.detail {
-                    seen = true
-                }
+            // Length-prefixed key: ("a:b", "c") and ("a", "b:c")
+            // must not deduplicate into each other.
+            let key = "${o.kind.len()}:${o.kind}${o.detail}"
+            if !seen.contains(key) {
+                seen.insert(key)
+                out.push(o.clone())
             }
-            if !seen { out.push(o.clone()) }
         }
     }
     out
@@ -952,6 +1884,9 @@ fn request_problems(request: Request) -> Vec<str> {
     let tenant_problem = tenant_id_error(request.principal.tenant)
     if !tenant_problem.is_empty() {
         problems.push("subject ${tenant_problem}")
+    }
+    if request.principal.role_names.len() > max_subject_roles() {
+        problems.push("subject has too many roles")
     }
     for role in request.principal.role_names {
         let problem = role_error(role)
@@ -977,13 +1912,30 @@ fn request_problems(request: Request) -> Vec<str> {
     problems
 }
 
-fn denied_decision(p: Policy, request: Request, reason: str) -> Decision {
+// redact_policy hides the policy's name, version, and fingerprint
+// (tenant-mismatch denials): the two tenant ids stay for audit,
+// but a foreign tenant learns nothing else about the policy it
+// was denied by, and the empty fingerprint also makes
+// is_current_for refuse the decision.
+fn denied_decision(
+    p: Policy,
+    request: Request,
+    reason: str,
+    binding: Evaluation,
+    expires_at: i64,
+    redact_policy: bool,
+) -> Decision {
     Decision {
         effect: Effect.Deny,
         reason: reason.clone(),
-        policy_name: p.name.clone(),
+        policy_name: if redact_policy { "" } else { p.name.clone() },
         tenant_id: request.principal.tenant.clone(),
         policy_tenant_id: p.tenant.clone(),
+        policy_version: if redact_policy { 0 } else { p.version },
+        policy_fingerprint: if redact_policy { "" } else { p.fingerprint() },
+        request_id: binding.request_id.clone(),
+        evaluated_at: binding.evaluated_at,
+        expires_at: expires_at,
         subject: request.principal.subject_id.clone(),
         action: request.action_name.clone(),
         resource: request.resource_snapshot.resource_id.clone(),
@@ -991,11 +1943,47 @@ fn denied_decision(p: Policy, request: Request, reason: str) -> Decision {
         matched_permits: Vec.new<str>(),
         matched_denies: Vec.new<str>(),
         obligations: Vec.new<Obligation>(),
+        discharged_obligations: Vec.new<Obligation>(),
         trace: Vec.new<TraceEntry>(),
     }
 }
 
-pub fn Policy.evaluate(p: Policy, request: Request) -> Decision {
+fn request_id_problem(request_id: str) -> str {
+    if request_id.is_empty() { return "request id is empty" }
+    if request_id.len() > 128 { return "request id is too long" }
+    if has_control(request_id) || has_invisible(request_id)
+        || request_id.contains(" ") {
+        return "request id contains whitespace, control, or invisible characters"
+    }
+    ""
+}
+
+fn evaluation_problem(binding: Evaluation) -> str {
+    let request_problem = request_id_problem(binding.request_id)
+    if !request_problem.is_empty() { return request_problem }
+    if binding.evaluated_at <= 0 { return "evaluated_at must be a positive unix timestamp" }
+    if binding.ttl_seconds <= 0 { return "decision ttl must be positive" }
+    if binding.ttl_seconds > max_decision_ttl_seconds() {
+        return "decision ttl exceeds the maximum of ${max_decision_ttl_seconds()} seconds"
+    }
+    if binding.evaluated_at > 9223372036854775807 - binding.ttl_seconds {
+        return "decision expiry overflows"
+    }
+    ""
+}
+
+fn evaluate_bound(p: Policy, request: Request, binding: Evaluation, timed: bool) -> Decision {
+    // A malformed time binding denies before anything else: a
+    // decision that cannot state when it expires must not permit.
+    let expires_at: i64 = 0
+    if timed {
+        let problem = evaluation_problem(binding)
+        if !problem.is_empty() {
+            return denied_decision(
+                p, request, "invalid evaluation binding: ${problem}", binding, 0, false)
+        }
+        expires_at = binding.evaluated_at + binding.ttl_seconds
+    }
     // Fail closed before any rule runs: a malformed request, an
     // invalid policy, or a tenant disagreement denies outright.
     // Tenant-mismatch denials carry no trace and no effective
@@ -1003,27 +1991,61 @@ pub fn Policy.evaluate(p: Policy, request: Request) -> Decision {
     let request_issues = request_problems(request)
     if !request_issues.is_empty() {
         return denied_decision(
-            p, request, "invalid request: ${std.text.join(request_issues, "; ")}")
+            p, request, "invalid request: ${std.text.join(request_issues, "; ")}",
+            binding, expires_at, false)
+    }
+    // Tenant disagreement is decided before policy validation
+    // (when the policy tenant is itself well-formed), so a
+    // foreign tenant cannot probe another tenant's policy
+    // problems, name, version, or fingerprint through denials.
+    if valid_tenant_id(p.tenant)
+        && (request.principal.tenant != p.tenant
+            || request.resource_snapshot.tenant != request.principal.tenant) {
+        return denied_decision(
+            p, request, "tenant mismatch; default deny", binding, expires_at, true)
     }
     let policy_issues = p.validate()
     if !policy_issues.is_empty() {
         return denied_decision(
-            p, request, "invalid policy: ${std.text.join(policy_issues, "; ")}")
+            p, request, "invalid policy: ${std.text.join(policy_issues, "; ")}",
+            binding, expires_at, false)
     }
     if request.principal.tenant != p.tenant
         || request.resource_snapshot.tenant != request.principal.tenant {
-        return denied_decision(p, request, "tenant mismatch; default deny")
+        return denied_decision(
+            p, request, "tenant mismatch; default deny", binding, expires_at, true)
     }
     let effective = p.effective_roles(request.principal.role_names)
     let attrs = request.attrs()
+    // subject.roles carries the effective (inherited) roles, the
+    // same set role selectors match: a deny condition
+    // contains(subject.roles, "viewer") must fire for an admin
+    // who inherits viewer, not only for a direct holder.
+    // Request.attrs() alone can only report held roles, since it
+    // has no policy to close them under.
+    for a in mut attrs {
+        if a.key == "subject.roles" {
+            a.value = AttrValue.StrSet { v: effective.clone() }
+        }
+    }
     let trace = Vec.new<TraceEntry>()
     let permits = Vec.new<str>()
     let denies = Vec.new<str>()
     let permit_rules = Vec.new<Rule>()
     let deny_rules = Vec.new<Rule>()
+    let want_trace = binding.trace
+    let effective_set = role_set(effective)
     for rule in p.rules {
-        let entry = rule_trace(rule, request, effective, attrs)
-        if entry.applicable {
+        let applicable = if want_trace {
+            let entry = rule_trace(rule, request, effective, effective_set, attrs)
+            let matched = entry.applicable
+            trace.push(entry)
+            matched
+        } else {
+            rule_applicable(
+                rule, request, effective_set, !effective.is_empty(), attrs)
+        }
+        if applicable {
             if rule.effect is .Permit {
                 permits.push(rule.id.clone())
                 permit_rules.push(rule.clone())
@@ -1032,7 +2054,6 @@ pub fn Policy.evaluate(p: Policy, request: Request) -> Decision {
                 deny_rules.push(rule.clone())
             }
         }
-        trace.push(entry)
     }
     let effect = Effect.Deny
     let reason = ""
@@ -1055,6 +2076,11 @@ pub fn Policy.evaluate(p: Policy, request: Request) -> Decision {
         policy_name: p.name.clone(),
         tenant_id: request.principal.tenant.clone(),
         policy_tenant_id: p.tenant.clone(),
+        policy_version: p.version,
+        policy_fingerprint: p.fingerprint(),
+        request_id: binding.request_id.clone(),
+        evaluated_at: binding.evaluated_at,
+        expires_at: expires_at,
         subject: request.principal.subject_id.clone(),
         action: request.action_name.clone(),
         resource: request.resource_snapshot.resource_id.clone(),
@@ -1062,54 +2088,1084 @@ pub fn Policy.evaluate(p: Policy, request: Request) -> Decision {
         matched_permits: permits,
         matched_denies: denies,
         obligations: obligations,
+        discharged_obligations: Vec.new<Obligation>(),
         trace: trace,
     }
+}
+
+// Pure evaluation with no time binding: the decision records the
+// policy version and fingerprint but no timestamp or expiry, and
+// is_permit gates it on obligations only. Prefer evaluate_at for
+// any decision that will be acted on after the moment of
+// evaluation, so staleness is checkable.
+pub fn Policy.evaluate(p: Policy, request: Request) -> Decision {
+    evaluate_bound(p, request, Evaluation.new("", 0, 0), false)
+}
+
+// Untimed evaluation without the per-rule trace. The trace names
+// every rule's selectors, so a decision that will leave the
+// server (support tooling, an API response) should be produced
+// this way or with Evaluation.without_trace; the verdict,
+// matched rules, and obligations are unchanged.
+pub fn Policy.evaluate_without_trace(p: Policy, request: Request) -> Decision {
+    evaluate_bound(p, request, Evaluation.without_trace("", 0, 0), false)
+}
+
+pub fn evaluate_without_trace(p: Policy, request: Request) -> Decision {
+    p.evaluate_without_trace(request)
+}
+
+// Time-bound evaluation. The decision carries the request id,
+// evaluated_at, and expires_at = evaluated_at + ttl_seconds
+// (ttl capped by max_decision_ttl_seconds), and is actionable
+// only through is_permit_at / is_permit_for.
+pub fn Policy.evaluate_at(p: Policy, request: Request, binding: Evaluation) -> Decision {
+    evaluate_bound(p, request, binding, true)
 }
 
 pub fn evaluate(p: Policy, request: Request) -> Decision {
     p.evaluate(request)
 }
 
-pub fn Decision.is_permit(d: Decision) -> bool { d.effect is .Permit }
+pub fn evaluate_at(p: Policy, request: Request, binding: Evaluation) -> Decision {
+    p.evaluate_at(request, binding)
+}
+
+// Record that an obligation has actually been performed. Moves it
+// from pending to discharged; returns "" on success. An unknown
+// or already-discharged obligation is an error and changes
+// nothing, so discharge cannot be claimed twice or for an
+// obligation the decision never carried. There is deliberately
+// no discharge-all: each obligation is discharged by name, after
+// the caller performs it.
+pub fn Decision.discharge(mut d: Decision, kind: str, detail: str) -> str {
+    let kept = Vec.new<Obligation>()
+    let found = false
+    for o in d.obligations {
+        if !found && o.kind == kind && o.detail == detail {
+            found = true
+            d.discharged_obligations.push(o.clone())
+        } else {
+            kept.push(o.clone())
+        }
+    }
+    if !found {
+        // Bounded labels: the refused kind/detail are caller
+        // input and must not make the error (or a log line
+        // carrying it) grow without limit.
+        let kind_label = if kind.len() > 128 {
+            "<oversized>"
+        } else {
+            audit_escape(kind)
+        }
+        let detail_label = if detail.len() > 512 {
+            "<oversized>"
+        } else {
+            audit_escape(detail)
+        }
+        return "no pending obligation ${kind_label}:${detail_label} on this decision"
+    }
+    d.obligations = kept
+    ""
+}
+
+pub fn Decision.discharge_obligation(mut d: Decision, obligation: Obligation) -> str {
+    d.discharge(obligation.kind, obligation.detail)
+}
+
+// Read-only accessors. Vec accessors return copies: mutating a
+// returned obligations/trace/roles list does not mutate the
+// decision it came from.
+pub fn Decision.effect(d: Decision) -> Effect { d.effect }
+pub fn Decision.reason(d: Decision) -> str { d.reason.clone() }
+pub fn Decision.policy_name(d: Decision) -> str { d.policy_name.clone() }
+pub fn Decision.tenant_id(d: Decision) -> str { d.tenant_id.clone() }
+pub fn Decision.policy_tenant_id(d: Decision) -> str {
+    d.policy_tenant_id.clone()
+}
+pub fn Decision.policy_version(d: Decision) -> u64 { d.policy_version }
+pub fn Decision.policy_fingerprint(d: Decision) -> str {
+    d.policy_fingerprint.clone()
+}
+pub fn Decision.request_id(d: Decision) -> str { d.request_id.clone() }
+pub fn Decision.evaluated_at(d: Decision) -> i64 { d.evaluated_at }
+pub fn Decision.expires_at(d: Decision) -> i64 { d.expires_at }
+pub fn Decision.subject(d: Decision) -> str { d.subject.clone() }
+pub fn Decision.action(d: Decision) -> str { d.action.clone() }
+pub fn Decision.resource(d: Decision) -> str { d.resource.clone() }
+pub fn Decision.effective_roles(d: Decision) -> Vec<str> {
+    d.effective_roles.clone()
+}
+pub fn Decision.matched_permits(d: Decision) -> Vec<str> {
+    d.matched_permits.clone()
+}
+pub fn Decision.matched_denies(d: Decision) -> Vec<str> {
+    d.matched_denies.clone()
+}
+pub fn Decision.obligations(d: Decision) -> Vec<Obligation> {
+    d.obligations.clone()
+}
+pub fn Decision.discharged_obligations(d: Decision) -> Vec<Obligation> {
+    d.discharged_obligations.clone()
+}
+pub fn Decision.trace(d: Decision) -> Vec<TraceEntry> { d.trace.clone() }
+
+pub fn Decision.has_pending_obligations(d: Decision) -> bool {
+    !d.obligations.is_empty()
+}
+
+// True only when the effect is Permit, every obligation has been
+// discharged, and the decision is not time-bound. A permit with a
+// pending step-up/redact/log obligation is not yet a permit the
+// caller may act on, and a time-bound decision must be checked
+// with is_permit_at / is_permit_for so expiry and policy version
+// are actually verified instead of assumed.
+pub fn Decision.is_permit(d: Decision) -> bool {
+    d.effect is .Permit && d.obligations.is_empty() && d.expires_at == 0
+}
 
 pub fn Decision.is_deny(d: Decision) -> bool { d.effect is .Deny }
 
-// Human-readable account of a decision: the verdict, why, which rules
-// matched, the obligations to discharge, and the per-rule trace.
+// Fresh means time-bound and now inside [evaluated_at, expires_at).
+// An untimed decision is never fresh, and neither is one checked
+// before its evaluation time or at/after its expiry.
+pub fn Decision.is_fresh_at(d: Decision, now: i64) -> bool {
+    d.evaluated_at > 0 && d.expires_at > d.evaluated_at
+        && now >= d.evaluated_at && now < d.expires_at
+}
+
+pub fn Decision.is_expired_at(d: Decision, now: i64) -> bool {
+    d.expires_at > 0 && now >= d.expires_at
+}
+
+// Actionable at a moment: permit effect, obligations discharged,
+// and still fresh. This is the gate for time-bound decisions.
+pub fn Decision.is_permit_at(d: Decision, now: i64) -> bool {
+    d.effect is .Permit && d.obligations.is_empty() && d.is_fresh_at(now)
+}
+
+// True when this decision was issued by exactly this policy: same
+// name, tenant, version, and fingerprint. A decision from policy
+// v1 is not current once v2 is active, and neither is one from a
+// same-version policy whose rules changed without a version bump.
+pub fn Decision.is_current_for(d: Decision, p: Policy) -> bool {
+    !d.policy_fingerprint.is_empty()
+        && d.policy_name == p.name
+        && d.policy_tenant_id == p.tenant
+        && d.policy_version == p.version
+        && d.policy_fingerprint == p.fingerprint()
+}
+
+// The full gate: actionable at now and issued by the policy that
+// is currently active.
+pub fn Decision.is_permit_for(d: Decision, p: Policy, now: i64) -> bool {
+    d.is_permit_at(now) && d.is_current_for(p)
+}
+
+// The bound gate without a signature: actionable, issued by the
+// active policy, and for exactly the expected request, tenant
+// (when stated), subject, action, and resource, at a now that
+// has not rolled back below the caller's monotonic floor. This
+// is a consistency check, not a forgery barrier - an unsigned
+// decision can be hand-built by host code; across a trust
+// boundary use SignedDecision.is_permit_bound.
+pub fn Decision.is_permit_bound(
+    d: Decision,
+    p: Policy,
+    expectation: DecisionExpectation,
+) -> bool {
+    expectation_matches(d, p, expectation)
+        && d.is_permit_for(p, expectation.now)
+}
+
+// ---------- signed decisions ----------
+//
+// Decision.sign MACs a canonical payload with HMAC-SHA256
+// (std.crypto.hmac_sha256) under a caller-supplied key. The
+// payload is length-prefixed field by field, in a fixed order,
+// under a domain-separation header naming the format version,
+// algorithm, and key id, and it covers every decision field:
+// effect, reason, policy name/tenant/version/fingerprint,
+// request id, evaluation and expiry times, subject, action,
+// resource, effective roles, matched rules, pending and
+// discharged obligations, and the trace. Clearing a pending
+// obligation, moving it to discharged, extending expiry,
+// swapping subject/action/resource/tenant, or editing the trace
+// after signing therefore fails verification, however the fields
+// were reached (Blood 0.0.28 does not enforce field privacy).
+// List order is part of the payload: reordering obligations or
+// roles is a different signed statement and does not verify.
+//
+// Only a time-bound, internally consistent decision is signable:
+// a request id, a positive evaluation time, an expiry within
+// max_decision_ttl_seconds, valid tenant/subject/action/resource,
+// a named policy at version >= 1 with a fingerprint, and an
+// effect that agrees with the matched rules (a Permit names at
+// least one permit rule and no deny rule; a Deny is never
+// permits-only). Untimed decisions, tenant-mismatch denials
+// (policy identity redacted), and malformed-binding denials are
+// refused: there is no honest statement to sign. Discharge
+// obligations before signing the decision that will be acted on;
+// discharging after signing invalidates the signature, by
+// design. A signed permit with obligations still pending
+// verifies as authentic but is not actionable.
+//
+// HMAC is symmetric: every verifier holding the key can also
+// sign. Keep the key in a KMS/secret store, give it only to
+// services trusted to issue decisions, rotate by key id (the
+// signature names its key id and verification requires the
+// expected one), and never derive it from a password or reuse a
+// key from another protocol. The key must be at least
+// min_signing_key_bytes of CSPRNG material; a key with fewer
+// than nine distinct byte values (all-zero, "aaaa...", 31
+// repeated bytes plus one other, an "ab" repeat, a repeated
+// password) is refused as a placeholder pattern. That is a
+// placeholder screen, not an entropy proof: a patterned key
+// above the threshold is still the caller's failure.
+// Verification recomputes the MAC and
+// compares with std.crypto.ct_eq; every malformed key, key id,
+// signature, or decision field fails closed (false / Err), never
+// a panic and never a partial accept.
+//
+// A signature does not make a decision single-use. Within its
+// window a signed, discharged permit can be presented again;
+// SignedDecision.is_permit_bound binds it to one expected
+// request/subject/action/resource and a monotonic time floor,
+// but stays stateless and passes on every presentation. If
+// acting twice on one request would matter, gate on
+// SpentRequestStore.claim_signed_permit instead: it runs the
+// bound check first (a refused presentation burns nothing) and
+// then claims tenant + request id until expires_at, so the
+// same permit, a re-signed copy under another key id, and a
+// reissued permit reusing the request id are all refused after
+// the first claim. Request ids must therefore be unique per
+// tenant for at least the permit window.
+
+fn signing_key_problem(key: Vec<u8>) -> str {
+    if key.len() < min_signing_key_bytes() {
+        return "signing key is shorter than ${min_signing_key_bytes()} bytes"
+    }
+    if key.len() > max_signing_key_bytes() {
+        return "signing key is longer than ${max_signing_key_bytes()} bytes"
+    }
+    let distinct = Vec.new<u8>()
+    for b in key {
+        if !distinct.contains(b) { distinct.push(b) }
+    }
+    if distinct.len() < 9 {
+        // All-zero, "aaaa...", 31 repeated bytes plus one
+        // other, "abab...", a repeated password: fewer than
+        // nine distinct byte values is a placeholder pattern,
+        // not 256 bits of CSPRNG material. A CSPRNG key of
+        // 32+ bytes falls below nine distinct values with
+        // negligible probability.
+        return "signing key has fewer than nine distinct byte values"
+    }
+    ""
+}
+
+fn signing_key_id_problem(key_id: str) -> str {
+    if key_id.is_empty() { return "signing key id is empty" }
+    if key_id.len() > 64 { return "signing key id is too long" }
+    if key_id.contains("..") {
+        return "signing key id contains a dot segment"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= key_id.len() { break }
+        let b = key_id.byte(i)
+        let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+        if i == 0 && !alnum {
+            return "signing key id must start with a letter or digit"
+        }
+        if i == key_id.len() - 1 && !alnum {
+            // A trailing dot/dash/underscore is exactly what a
+            // downstream KMS or filesystem lookup normalises
+            // away, aliasing this id onto another rotation epoch.
+            return "signing key id must end with a letter or digit"
+        }
+        if !alnum && b != 46 && b != 95 && b != 45 {
+            return "signing key id contains a character outside [A-Za-z0-9._-]"
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn is_lower_hex(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn rule_id_problem(id: str) -> str {
+    if id.is_empty() { return "rule id is empty" }
+    if id.len() > 128 { return "rule id is too long" }
+    if has_control(id) || has_invisible(id) || id.contains(" ") {
+        return "rule id contains whitespace, control, or invisible characters"
+    }
+    ""
+}
+
+// Why this decision cannot be signed (or a presented decision
+// cannot verify), or "" when it is a consistent, time-bound
+// statement. The same check runs at sign and verify time, so a
+// hand-built decision that evaluate could never have produced -
+// a permit with no matched rule, a permit that also matched a
+// deny, an obligation both pending and discharged, a duplicated
+// role - is refused on both sides.
+fn decision_signing_problem(d: Decision) -> str {
+    let binding = Evaluation.new(d.request_id, d.evaluated_at, 1)
+    let request_problem = evaluation_problem(binding)
+    if !request_problem.is_empty() {
+        return "decision is not time-bound: ${request_problem}"
+    }
+    if d.expires_at <= d.evaluated_at {
+        return "decision expiry is not after its evaluation time"
+    }
+    if d.expires_at - d.evaluated_at > max_decision_ttl_seconds() {
+        return "decision ttl exceeds the maximum of ${max_decision_ttl_seconds()} seconds"
+    }
+    if !valid_tenant_id(d.tenant_id) {
+        return "decision tenant id is invalid"
+    }
+    if !valid_tenant_id(d.policy_tenant_id) {
+        return "decision policy tenant id is invalid"
+    }
+    if d.policy_name.is_empty() || d.policy_name.len() > 256
+        || has_control(d.policy_name) || has_invisible(d.policy_name) {
+        return "decision policy name is invalid"
+    }
+    if d.policy_version == 0 {
+        return "decision policy version must be at least 1"
+    }
+    if !is_lower_hex(d.policy_fingerprint, 64) {
+        return "decision policy fingerprint is missing or malformed"
+    }
+    let subject_problem = subject_error(d.subject)
+    if !subject_problem.is_empty() { return subject_problem }
+    let action_problem = action_error(d.action)
+    if !action_problem.is_empty() { return action_problem }
+    let resource_problem = resource_error(d.resource)
+    if !resource_problem.is_empty() { return resource_problem }
+    if d.reason.len() > 8192 { return "decision reason is too long" }
+    if d.effect is .Permit {
+        if d.tenant_id != d.policy_tenant_id {
+            return "permit decision crosses tenants"
+        }
+        if d.matched_permits.is_empty() {
+            return "permit decision names no matched permit rule"
+        }
+        if !d.matched_denies.is_empty() {
+            return "permit decision also matched a deny rule"
+        }
+    } else if !d.matched_permits.is_empty() && d.matched_denies.is_empty() {
+        return "deny decision matched only permit rules"
+    }
+    if d.effective_roles.len()
+        > max_subject_roles() + max_role_edges() {
+        return "decision has too many effective roles"
+    }
+    if (!d.matched_permits.is_empty() || !d.matched_denies.is_empty())
+        && d.effective_roles.is_empty() {
+        // A matched rule's role selector matched some effective
+        // role (even "*" requires a held role); a rule-matched
+        // decision naming no role was never evaluated.
+        return "decision matched a rule but names no effective role"
+    }
+    let roles_seen = Set.new<str>()
+    for role in d.effective_roles {
+        if !role_error(role).is_empty() {
+            return "decision effective role is invalid"
+        }
+        if roles_seen.contains(role) {
+            return "decision effective roles contain a duplicate"
+        }
+        roles_seen.insert(role.clone())
+    }
+    if d.matched_permits.len() > max_rules()
+        || d.matched_denies.len() > max_rules() {
+        return "decision matched too many rules"
+    }
+    let matched_seen = Set.new<str>()
+    for id in d.matched_permits {
+        if !rule_id_problem(id).is_empty() {
+            return "decision matched permit rule id is invalid"
+        }
+        if matched_seen.contains(id) {
+            return "decision matched rules contain a duplicate"
+        }
+        matched_seen.insert(id.clone())
+    }
+    for id in d.matched_denies {
+        if !rule_id_problem(id).is_empty() {
+            return "decision matched deny rule id is invalid"
+        }
+        if matched_seen.contains(id) {
+            return "decision matched rules contain a duplicate"
+        }
+        matched_seen.insert(id.clone())
+    }
+    if d.obligations.len() > max_total_obligations()
+        || d.discharged_obligations.len() > max_total_obligations() {
+        return "decision has too many obligations"
+    }
+    let obligations_seen = Set.new<str>()
+    for o in d.obligations {
+        if o.kind.is_empty() || o.kind.len() > 128 || o.detail.len() > 512
+            || has_control(o.kind) || has_control(o.detail)
+            || has_invisible(o.kind) || has_invisible(o.detail) {
+            return "decision obligation is invalid"
+        }
+        let key = "${o.kind.len()}:${o.kind}${o.detail}"
+        if obligations_seen.contains(key) {
+            return "decision obligations contain a duplicate"
+        }
+        obligations_seen.insert(key)
+    }
+    for o in d.discharged_obligations {
+        if o.kind.is_empty() || o.kind.len() > 128 || o.detail.len() > 512
+            || has_control(o.kind) || has_control(o.detail)
+            || has_invisible(o.kind) || has_invisible(o.detail) {
+            return "decision discharged obligation is invalid"
+        }
+        let key = "${o.kind.len()}:${o.kind}${o.detail}"
+        if obligations_seen.contains(key) {
+            return "decision obligation is both pending and discharged, or duplicated"
+        }
+        obligations_seen.insert(key)
+    }
+    if d.trace.len() > max_rules() {
+        return "decision trace has too many entries"
+    }
+    let trace_seen = Set.new<str>()
+    for entry in d.trace {
+        if !rule_id_problem(entry.rule_id).is_empty() {
+            return "decision trace rule id is invalid"
+        }
+        if entry.detail.len() > 8192 {
+            return "decision trace detail is too long"
+        }
+        if trace_seen.contains(entry.rule_id) {
+            return "decision trace contains a duplicate rule"
+        }
+        trace_seen.insert(entry.rule_id.clone())
+    }
+    if !d.trace.is_empty() {
+        // A present trace must agree with the matched lists: an
+        // applicable permit/deny entry is exactly a matched
+        // permit/deny rule. (An empty trace is the opted-out
+        // form and carries no such claim.)
+        let trace_permits = Set.new<str>()
+        let trace_denies = Set.new<str>()
+        for entry in d.trace {
+            if entry.applicable {
+                if entry.effect is .Permit {
+                    trace_permits.insert(entry.rule_id.clone())
+                } else {
+                    trace_denies.insert(entry.rule_id.clone())
+                }
+            }
+        }
+        if trace_permits.len() != d.matched_permits.len()
+            || trace_denies.len() != d.matched_denies.len() {
+            return "decision trace disagrees with its matched rules"
+        }
+        for id in d.matched_permits {
+            if !trace_permits.contains(id) {
+                return "decision trace disagrees with its matched rules"
+            }
+        }
+        for id in d.matched_denies {
+            if !trace_denies.contains(id) {
+                return "decision trace disagrees with its matched rules"
+            }
+        }
+    }
+    // Payload budget charged before the payload is built, so
+    // verifying a presented decision with maximal trace and
+    // obligation lists cannot force a multi-megabyte allocation
+    // just to refuse it.
+    let estimate: u64 = 512 + d.reason.len() + d.policy_name.len()
+        + d.tenant_id.len() + d.policy_tenant_id.len()
+        + d.policy_fingerprint.len() + d.request_id.len()
+        + d.subject.len() + d.action.len() + d.resource.len()
+    for role in d.effective_roles {
+        estimate = estimate + role.len() + 24
+    }
+    for id in d.matched_permits {
+        estimate = estimate + id.len() + 24
+    }
+    for id in d.matched_denies {
+        estimate = estimate + id.len() + 24
+    }
+    for o in d.obligations {
+        estimate = estimate + o.kind.len() + o.detail.len() + 48
+    }
+    for o in d.discharged_obligations {
+        estimate = estimate + o.kind.len() + o.detail.len() + 48
+    }
+    for entry in d.trace {
+        estimate = estimate + entry.rule_id.len()
+            + entry.detail.len() + 96
+        if estimate > max_decision_payload_bytes() {
+            return "decision signing payload is too large"
+        }
+    }
+    if estimate > max_decision_payload_bytes() {
+        return "decision signing payload is too large"
+    }
+    ""
+}
+
+fn payload_field(name: str, value: str) -> str {
+    "${name}=${value.len()}:${value}\n"
+}
+
+// The exact bytes Decision.sign MACs (as UTF-8), for interop and
+// audit: a domain header, then length-prefixed fields in fixed
+// order. Length prefixes make field boundaries unambiguous for
+// arbitrary values - no separator injection can move text from
+// one field into another. Err when the decision is not signable
+// or the payload would exceed max_decision_payload_bytes.
+pub fn Decision.signing_payload(
+    d: Decision,
+    key_id: str,
+) -> Result<str, str> {
+    let key_id_problem = signing_key_id_problem(key_id)
+    if !key_id_problem.is_empty() { return .Err(key_id_problem) }
+    let problem = decision_signing_problem(d)
+    if !problem.is_empty() { return .Err(problem) }
+    let out = "bloodstack-authz/decision-signature/v1\n"
+    out.push(payload_field("alg", "hmac-sha256"))
+    out.push(payload_field("key_id", key_id))
+    out.push(payload_field("effect", effect_name(d.effect)))
+    out.push(payload_field("reason", d.reason))
+    out.push(payload_field("policy_name", d.policy_name))
+    out.push(payload_field("tenant_id", d.tenant_id))
+    out.push(payload_field("policy_tenant_id", d.policy_tenant_id))
+    out.push(payload_field("policy_version", "${d.policy_version}"))
+    out.push(payload_field("policy_fingerprint", d.policy_fingerprint))
+    out.push(payload_field("request_id", d.request_id))
+    out.push(payload_field("evaluated_at", "${d.evaluated_at}"))
+    out.push(payload_field("expires_at", "${d.expires_at}"))
+    out.push(payload_field("subject", d.subject))
+    out.push(payload_field("action", d.action))
+    out.push(payload_field("resource", d.resource))
+    out.push("effective_roles=${d.effective_roles.len()}\n")
+    for role in d.effective_roles {
+        out.push(payload_field("effective_role", role))
+    }
+    out.push("matched_permits=${d.matched_permits.len()}\n")
+    for id in d.matched_permits {
+        out.push(payload_field("matched_permit", id))
+    }
+    out.push("matched_denies=${d.matched_denies.len()}\n")
+    for id in d.matched_denies {
+        out.push(payload_field("matched_deny", id))
+    }
+    out.push("obligations=${d.obligations.len()}\n")
+    for o in d.obligations {
+        out.push(payload_field("obligation_kind", o.kind))
+        out.push(payload_field("obligation_detail", o.detail))
+    }
+    out.push("discharged_obligations=${d.discharged_obligations.len()}\n")
+    for o in d.discharged_obligations {
+        out.push(payload_field("discharged_kind", o.kind))
+        out.push(payload_field("discharged_detail", o.detail))
+    }
+    out.push("trace=${d.trace.len()}\n")
+    for entry in d.trace {
+        out.push(payload_field("trace_rule", entry.rule_id))
+        out.push(payload_field("trace_effect", effect_name(entry.effect)))
+        out.push(payload_field(
+            "trace_applicable", if entry.applicable { "1" } else { "0" }))
+        out.push(payload_field("trace_detail", entry.detail))
+    }
+    if out.len() > max_decision_payload_bytes() {
+        return .Err("decision signing payload is too large")
+    }
+    .Ok(out)
+}
+
+fn hex_digest(digest: [u8; 32]) -> str {
+    let hex = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        let b = digest[i]
+        buf.push_byte(hex.byte((b >> 4).to_u64()))
+        buf.push_byte(hex.byte((b & 15).to_u64()))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+fn decision_signature(
+    d: Decision,
+    key_id: str,
+    key: Vec<u8>,
+) -> Result<str, str> {
+    let key_problem = signing_key_problem(key)
+    if !key_problem.is_empty() { return .Err(key_problem) }
+    let payload = match d.signing_payload(key_id) {
+        .Ok(text) => text,
+        .Err(msg) => return .Err(msg),
+    }
+    let mac = std.crypto.hmac_sha256(key, std.bytes.of_str(payload))
+    .Ok("v1:${key_id}:${hex_digest(mac)}")
+}
+
+// Sign a time-bound decision for transport across a trust
+// boundary. Err (and no signature) for a malformed key or key
+// id, an untimed or inconsistent decision, or an oversized
+// payload. Discharge obligations first if the signed decision
+// is the one that will be acted on.
+pub fn Decision.sign(
+    d: Decision,
+    key_id: str,
+    key: Vec<u8>,
+) -> Result<SignedDecision, str> {
+    match decision_signature(d, key_id, key) {
+        .Ok(signature) => .Ok(SignedDecision {
+            decision: d.clone(),
+            key_id: key_id.clone(),
+            signature: signature,
+        }),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+// Rebuild a SignedDecision from transported parts. This checks
+// nothing: the result is untrusted until verify or
+// is_permit_bound passes with the expected key id and key.
+pub fn SignedDecision.from_parts(
+    decision: Decision,
+    key_id: str,
+    signature: str,
+) -> SignedDecision {
+    SignedDecision {
+        decision: decision.clone(),
+        key_id: key_id.clone(),
+        signature: signature.clone(),
+    }
+}
+
+pub fn SignedDecision.decision(s: SignedDecision) -> Decision {
+    s.decision.clone()
+}
+
+pub fn SignedDecision.key_id(s: SignedDecision) -> str {
+    s.key_id.clone()
+}
+
+pub fn SignedDecision.signature(s: SignedDecision) -> str {
+    s.signature.clone()
+}
+
+// True only when signature is exactly the v1 HMAC of this
+// decision under the expected key id and key. The presented
+// signature must match the strict v1:<key_id>:<lowercase hex>
+// shape for the expected key id (no uppercase hex, no extra
+// segments, no whitespace, no other version), and the MAC
+// comparison is constant-time. Any malformed input is false.
+pub fn Decision.verify_signature(
+    d: Decision,
+    key_id: str,
+    key: Vec<u8>,
+    signature: str,
+) -> bool {
+    if !signing_key_id_problem(key_id).is_empty() { return false }
+    if signature.len() != 3 + key_id.len() + 1 + 64 { return false }
+    if !signature.starts_with("v1:${key_id}:") { return false }
+    let presented_hex = signature[signature.len() - 64..signature.len()]
+    if !is_lower_hex(presented_hex, 64) { return false }
+    let expected = match decision_signature(d, key_id, key) {
+        .Ok(text) => text,
+        .Err(_) => return false,
+    }
+    std.crypto.ct_eq(
+        std.bytes.of_str(signature), std.bytes.of_str(expected))
+}
+
+pub fn SignedDecision.verify(
+    s: SignedDecision,
+    key_id: str,
+    key: Vec<u8>,
+) -> bool {
+    if s.key_id != key_id { return false }
+    s.decision.verify_signature(key_id, key, s.signature)
+}
+
+// Authentic and actionable at now: signature valid, permit
+// effect, obligations discharged, inside the validity window.
+pub fn SignedDecision.is_permit_at(
+    s: SignedDecision,
+    key_id: str,
+    key: Vec<u8>,
+    now: i64,
+) -> bool {
+    s.verify(key_id, key) && s.decision.is_permit_at(now)
+}
+
+// Authentic, actionable at now, and issued by exactly the
+// currently active policy.
+pub fn SignedDecision.is_permit_for(
+    s: SignedDecision,
+    key_id: str,
+    key: Vec<u8>,
+    p: Policy,
+    now: i64,
+) -> bool {
+    s.verify(key_id, key) && s.decision.is_permit_for(p, now)
+}
+
+// The full cross-boundary gate: authentic, actionable, issued by
+// the active policy, and for exactly the request, subject,
+// action, and resource the verifier is serving, at a now that
+// has not rolled back below the verifier's monotonic floor and
+// for a decision not evaluated before that floor. Empty
+// expectation fields and a negative floor fail closed. This
+// still does not make the decision single-use: gate on
+// SpentRequestStore.claim_signed_permit for that.
+// Exact expectation match shared by the signed and unsigned
+// bound gates. Empty expectation fields and a negative floor
+// fail closed. A stated tenant must be well-formed and equal
+// the decision's tenant, the policy tenant recorded on the
+// decision, and the active policy's tenant; an unstated tenant
+// keeps the legacy behaviour where the active policy alone
+// binds it.
+fn expectation_matches(
+    d: Decision,
+    p: Policy,
+    expectation: DecisionExpectation,
+) -> bool {
+    if expectation.request_id.is_empty()
+        || expectation.subject.is_empty()
+        || expectation.action.is_empty()
+        || expectation.resource.is_empty()
+        || expectation.now <= 0
+        || expectation.not_before < 0 {
+        return false
+    }
+    if expectation.now < expectation.not_before { return false }
+    if d.evaluated_at < expectation.not_before { return false }
+    if d.request_id != expectation.request_id { return false }
+    if d.subject != expectation.subject { return false }
+    if d.action != expectation.action { return false }
+    if d.resource != expectation.resource { return false }
+    if !expectation.tenant_id.is_empty() {
+        if !valid_tenant_id(expectation.tenant_id) { return false }
+        if d.tenant_id != expectation.tenant_id { return false }
+        if d.policy_tenant_id != expectation.tenant_id { return false }
+        if p.tenant != expectation.tenant_id { return false }
+    }
+    true
+}
+
+pub fn SignedDecision.is_permit_bound(
+    s: SignedDecision,
+    key_id: str,
+    key: Vec<u8>,
+    p: Policy,
+    expectation: DecisionExpectation,
+) -> bool {
+    expectation_matches(s.decision, p, expectation)
+        && s.is_permit_for(key_id, key, p, expectation.now)
+}
+
+// ---------- spent-request store (single-use permits) ----------
+//
+// claim is the only gate; is_spent is advisory. Every malformed
+// input, rolled-back clock, and full store refuses the claim
+// (false) and records nothing new, except that re-presenting an
+// already-spent request with a later expiry extends its record
+// to that expiry: a permit reissued under the same request id
+// with a longer window must not become claimable when the first
+// record lapses. A well-formed duplicate also raises the time
+// floor to its now, extension or not: the presentation proves
+// the clock reached that now, so rolling it back afterwards
+// cannot make another permit claimable in a window that has
+// already passed. Malformed and unverified presentations raise
+// nothing, so they cannot poison the floor. Unexpired records are never evicted to make
+// room; expired records are pruned lazily when a new claim
+// finds the store full, or explicitly with prune. Claim cost is
+// one map lookup, plus an O(capacity) prune only on the
+// full-store path.
+
+pub fn SpentRequestStore.new(
+    capacity: u64,
+) -> Result<SpentRequestStore, str> {
+    if capacity == 0 {
+        return .Err("spent-request store capacity must be at least 1")
+    }
+    if capacity > max_spent_requests() {
+        return .Err(
+            "spent-request store capacity exceeds ${max_spent_requests()}")
+    }
+    .Ok(SpentRequestStore {
+        capacity: capacity,
+        entries: Map.new<str, i64>(),
+        floor: 0,
+    })
+}
+
+pub fn SpentRequestStore.with_default_capacity() -> SpentRequestStore {
+    SpentRequestStore {
+        capacity: default_spent_request_capacity(),
+        entries: Map.new<str, i64>(),
+        floor: 0,
+    }
+}
+
+pub fn SpentRequestStore.capacity(s: SpentRequestStore) -> u64 {
+    s.capacity
+}
+
+// Records currently held, including expired ones not yet
+// pruned; prune(now) reclaims those.
+pub fn SpentRequestStore.len(s: SpentRequestStore) -> u64 {
+    s.entries.len()
+}
+
+fn spent_key(tenant_id: str, request_id: str) -> str {
+    "${tenant_id.len()}:${tenant_id}${request_id}"
+}
+
+fn spent_store_problem(s: SpentRequestStore) -> str {
+    if s.capacity == 0 || s.capacity > max_spent_requests() {
+        return "spent-request store capacity is invalid"
+    }
+    if s.entries.len() > s.capacity {
+        return "spent-request store holds more records than its capacity"
+    }
+    if s.floor < 0 {
+        return "spent-request store time floor is invalid"
+    }
+    ""
+}
+
+fn spent_claim_problem(
+    tenant_id: str,
+    request_id: str,
+    expires_at: i64,
+    now: i64,
+) -> str {
+    if !valid_tenant_id(tenant_id) { return "tenant id is invalid" }
+    let request_problem = request_id_problem(request_id)
+    if !request_problem.is_empty() { return request_problem }
+    if now <= 0 { return "now must be a positive unix timestamp" }
+    if expires_at <= now { return "claim expiry is not after now" }
+    // A record only has to outlive its permit, and permits live
+    // at most max_decision_ttl_seconds; a far-future expiry
+    // would pin a capacity slot effectively forever.
+    if expires_at - now > max_decision_ttl_seconds() {
+        return "claim expiry exceeds the maximum decision ttl"
+    }
+    ""
+}
+
+// Remove every record whose expiry has been reached
+// (expires_at <= now; the permit itself is dead at expires_at).
+// Returns how many were removed. A non-positive or rolled-back
+// now removes nothing and does not move the floor; a valid
+// prune raises the floor to now even when it removes nothing,
+// so pruning ahead of the real clock fails later claims closed
+// instead of reopening spent requests. An invalid store prunes
+// nothing.
+pub fn SpentRequestStore.prune(mut s: SpentRequestStore, now: i64) -> u64 {
+    if !spent_store_problem(s).is_empty() { return 0 }
+    if now <= 0 || now < s.floor { return 0 }
+    s.floor = now
+    let removed: u64 = 0
+    for key in s.entries.keys_view().to_vec() {
+        let expires_at = s.entries.lookup(key) ?? 0
+        if expires_at <= now {
+            s.entries.remove(key)
+            removed = removed + 1
+        }
+    }
+    removed
+}
+
+// Advisory only: true when this tenant + request id holds an
+// unexpired record at now, and also true for malformed input
+// or a rolled-back clock, where "not spent" cannot be proven.
+// Acting must gate on claim / claim_signed_permit, never on
+// !is_spent followed by a separate claim.
+pub fn SpentRequestStore.is_spent(
+    s: SpentRequestStore,
+    tenant_id: str,
+    request_id: str,
+    now: i64,
+) -> bool {
+    if !spent_store_problem(s).is_empty() { return true }
+    if !valid_tenant_id(tenant_id)
+        || !request_id_problem(request_id).is_empty()
+        || now <= 0 || now < s.floor {
+        return true
+    }
+    match s.entries.lookup(spent_key(tenant_id, request_id)) {
+        .Some(expires_at) => expires_at > now,
+        .None => false,
+    }
+}
+
+// Claim tenant + request id until expires_at. True exactly
+// once per record window: a second claim while the record is
+// unexpired is false (and extends the record if it carries a
+// later expiry, per the section comment). After the record
+// expires the same id may be claimed again, which is safe only
+// because the permit it guarded is expired by then too; raw
+// claim is for already-verified requests, so prefer
+// claim_signed_permit, which verifies before claiming.
+pub fn SpentRequestStore.claim(
+    mut s: SpentRequestStore,
+    tenant_id: str,
+    request_id: str,
+    expires_at: i64,
+    now: i64,
+) -> bool {
+    if !spent_store_problem(s).is_empty() { return false }
+    if !spent_claim_problem(tenant_id, request_id, expires_at, now)
+        .is_empty() {
+        return false
+    }
+    if now < s.floor { return false }
+    let key = spent_key(tenant_id, request_id)
+    match s.entries.lookup(key) {
+        .Some(recorded) => {
+            if recorded > now {
+                if expires_at > recorded {
+                    s.entries.insert(key, expires_at)
+                }
+                s.floor = now
+                return false
+            }
+            // Expired record: replace it in place, even when
+            // the store is full.
+            s.entries.insert(key, expires_at)
+            s.floor = now
+            return true
+        },
+        .None => {},
+    }
+    if s.entries.len() >= s.capacity {
+        s.prune(now)
+        if s.entries.len() >= s.capacity { return false }
+    }
+    s.entries.insert(key, expires_at)
+    s.floor = now
+    true
+}
+
+// The single-use cross-boundary gate: the full bound check
+// (signature, active policy, exact expectation, freshness,
+// monotonic floor) runs first and a refused presentation
+// records nothing, so a tampered, expired, wrong-request, or
+// obligation-pending permit cannot burn the legitimate claim.
+// Only then is tenant + request id claimed until the decision
+// expiry; true means act now, and every later presentation of
+// the same request - the identical permit, a re-signed copy,
+// or a reissue reusing the request id - is false while the
+// record lives. The tenant claimed is the decision's, which
+// the bound check has already tied to the active policy (and
+// to the expectation tenant when one is stated).
+pub fn SpentRequestStore.claim_signed_permit(
+    mut s: SpentRequestStore,
+    signed: SignedDecision,
+    key_id: str,
+    key: Vec<u8>,
+    p: Policy,
+    expectation: DecisionExpectation,
+) -> bool {
+    if !signed.is_permit_bound(key_id, key, p, expectation) {
+        return false
+    }
+    s.claim(
+        signed.decision.tenant_id,
+        signed.decision.request_id,
+        signed.decision.expires_at,
+        expectation.now,
+    )
+}
+
+fn obligation_text(obligations: Vec<Obligation>) -> str {
+    if obligations.is_empty() { return "(none)" }
+    let parts = Vec.new<str>()
+    for o in obligations {
+        if o.detail.is_empty() {
+            parts.push(audit_escape(o.kind))
+        } else {
+            parts.push("${audit_escape(o.kind)}:${audit_escape(o.detail)}")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+// Human-readable account of a decision: the verdict, why, which
+// policy version decided, which rules matched, the obligations
+// pending and discharged, and the per-rule trace. Every
+// interpolated value is audit-escaped, so no field can forge an
+// extra line in a log.
 pub fn Decision.explain(d: Decision) -> str {
     let out = ""
     out.push("decision: ${effect_name(d.effect)}\n")
-    out.push("policy: ${d.policy_name}\n")
-    out.push("tenant: ${d.tenant_id} policy tenant: ${d.policy_tenant_id}\n")
-    out.push("subject: ${d.subject} action: ${d.action} resource: ${d.resource}\n")
-    out.push("effective roles: [${std.text.join(d.effective_roles, ", ")}]\n")
-    out.push("reason: ${d.reason}\n")
-    let permit_text = if d.matched_permits.is_empty() { "(none)" } else { std.text.join(d.matched_permits, ", ") }
-    let deny_text = if d.matched_denies.is_empty() { "(none)" } else { std.text.join(d.matched_denies, ", ") }
+    out.push("policy: ${audit_escape(d.policy_name)}\n")
+    out.push("policy version: ${d.policy_version} fingerprint: ${audit_escape(d.policy_fingerprint)}\n")
+    out.push("tenant: ${audit_escape(d.tenant_id)} policy tenant: ${audit_escape(d.policy_tenant_id)}\n")
+    out.push("request: ${audit_escape(d.request_id)} evaluated_at: ${d.evaluated_at} expires_at: ${d.expires_at}\n")
+    out.push("subject: ${audit_escape(d.subject)} action: ${audit_escape(d.action)} resource: ${audit_escape(d.resource)}\n")
+    out.push("effective roles: [${escaped_join(d.effective_roles, ", ")}]\n")
+    out.push("reason: ${audit_escape(d.reason)}\n")
+    let permit_text = if d.matched_permits.is_empty() { "(none)" } else { escaped_join(d.matched_permits, ", ") }
+    let deny_text = if d.matched_denies.is_empty() { "(none)" } else { escaped_join(d.matched_denies, ", ") }
     out.push("matched permit rules: ${permit_text}\n")
     out.push("matched deny rules: ${deny_text}\n")
-    if d.obligations.is_empty() {
-        out.push("obligations: (none)\n")
-    } else {
-        let parts = Vec.new<str>()
-        for o in d.obligations {
-            if o.detail.is_empty() {
-                parts.push(o.kind.clone())
-            } else {
-                parts.push("${o.kind}:${o.detail}")
-            }
-        }
-        out.push("obligations: ${std.text.join(parts, ", ")}\n")
-    }
+    out.push("obligations: ${obligation_text(d.obligations)}\n")
+    out.push("discharged obligations: ${obligation_text(d.discharged_obligations)}\n")
     out.push("trace:\n")
     for entry in d.trace {
         let mark = if entry.applicable { "applicable" } else { "not applicable" }
-        out.push("  [${effect_name(entry.effect)}] ${entry.rule_id}: ${mark} - ${entry.detail}\n")
+        out.push("  [${effect_name(entry.effect)}] ${audit_escape(entry.rule_id)}: ${mark} - ${audit_escape(entry.detail)}\n")
     }
     out
 }
 
 pub fn explain(d: Decision) -> str { d.explain() }
+
+// Shareable account of a decision: verdict, timing, policy
+// fingerprint, and counts only. No subject, tenant, request id,
+// resource, effective roles, obligation kind/detail, reason, or
+// trace detail - each of those can carry personal data or
+// policy structure, and this is the form safe to return to the
+// decision subject or attach to a support ticket. explain()
+// remains the internal audit surface.
+pub fn Decision.explain_redacted(d: Decision) -> str {
+    let applicable: u64 = 0
+    for entry in d.trace {
+        if entry.applicable { applicable = applicable + 1 }
+    }
+    let out = ""
+    out.push("decision: ${effect_name(d.effect)}\n")
+    out.push("policy version: ${d.policy_version} fingerprint: ${audit_escape(d.policy_fingerprint)}\n")
+    out.push("evaluated_at: ${d.evaluated_at} expires_at: ${d.expires_at}\n")
+    out.push("matched permit rules: ${d.matched_permits.len()} matched deny rules: ${d.matched_denies.len()}\n")
+    out.push("obligations pending: ${d.obligations.len()} discharged: ${d.discharged_obligations.len()}\n")
+    out.push("trace entries: ${d.trace.len()} applicable: ${applicable}\n")
+    out
+}
+
+pub fn explain_redacted(d: Decision) -> str { d.explain_redacted() }
 
 // ---------- validation ----------
 
@@ -1127,10 +3183,10 @@ fn action_selector_error(selector: str) -> str {
     if selector.ends_with(":*") {
         let prefix = selector[0..selector.len() - 2]
         if prefix.is_empty() { return "action selector :* has an empty prefix" }
-        if prefix.contains("*") { return "action selector ${selector} has a stray wildcard" }
+        if prefix.contains("*") { return "action selector ${bounded_label(selector)} has a stray wildcard" }
         return action_error(prefix)
     }
-    if selector.contains("*") { return "action selector ${selector} has a stray wildcard" }
+    if selector.contains("*") { return "action selector ${bounded_label(selector)} has a stray wildcard" }
     action_error(selector)
 }
 
@@ -1139,79 +3195,290 @@ fn resource_selector_error(selector: str) -> str {
     if selector.ends_with("/*") {
         let base = selector[0..selector.len() - 2]
         if base.is_empty() { return "resource selector /* has an empty base" }
-        if base.contains("*") { return "resource selector ${selector} has a stray wildcard" }
+        if base.contains("*") { return "resource selector ${bounded_label(selector)} has a stray wildcard" }
         return resource_error(base)
     }
     if selector.ends_with(":*") {
         let base = selector[0..selector.len() - 2]
         if base.is_empty() { return "resource selector :* has an empty base" }
-        if base.contains("*") { return "resource selector ${selector} has a stray wildcard" }
+        if base.contains("*") { return "resource selector ${bounded_label(selector)} has a stray wildcard" }
         return resource_error(base)
     }
-    if selector.contains("*") { return "resource selector ${selector} has a stray wildcard" }
+    if selector.contains("*") { return "resource selector ${bounded_label(selector)} has a stray wildcard" }
     resource_error(selector)
+}
+
+// Condition values that can never legitimately hold, or that
+// would hold vacuously: an empty contains/substring/prefix needle
+// (substring/prefix of "" is true for every string), an empty
+// in-set, empty set elements, and oversized values.
+fn condition_value_error(c: Condition) -> str {
+    // Operator/value type matrix. A mismatched condition can
+    // never hold, which on a deny rule silently disables the
+    // deny and lets a permit win, so it is invalid policy, not
+    // a condition that merely happens to be false. eq/ne accept
+    // any value type (the attribute's type is not known here);
+    // exists takes no value and must carry the canonical true.
+    let type_ok = match c.op {
+        Op.Eq => true,
+        Op.Ne => true,
+        Op.In => match c.value { AttrValue.StrSet { v: _ } => true, _ => false },
+        Op.Contains => match c.value { AttrValue.Str { v: _ } => true, _ => false },
+        Op.Substring => match c.value { AttrValue.Str { v: _ } => true, _ => false },
+        Op.Prefix => match c.value { AttrValue.Str { v: _ } => true, _ => false },
+        Op.Gt => match c.value { AttrValue.Int { v: _ } => true, _ => false },
+        Op.Gte => match c.value { AttrValue.Int { v: _ } => true, _ => false },
+        Op.Lt => match c.value { AttrValue.Int { v: _ } => true, _ => false },
+        Op.Lte => match c.value { AttrValue.Int { v: _ } => true, _ => false },
+        Op.Exists => match c.value {
+            AttrValue.Bool { v } => v,
+            _ => false,
+        },
+    }
+    if !type_ok {
+        return "${op_name(c.op)} condition has a value of the wrong type"
+    }
+    let needle_op = c.op is .Contains || c.op is .Substring || c.op is .Prefix
+    match c.value {
+        AttrValue.Str { v } => {
+            if v.len() > 1024 { return "condition value is too long" }
+            if needle_op && v.is_empty() {
+                return "${op_name(c.op)} condition has an empty value"
+            }
+            ""
+        },
+        AttrValue.StrSet { v } => {
+            if v.len() > max_set_elements() {
+                return "condition set value has too many elements"
+            }
+            if c.op is .In && v.is_empty() {
+                return "in condition has an empty value set"
+            }
+            for element in v {
+                if element.is_empty() {
+                    return "condition set value has an empty element"
+                }
+                if element.len() > 256 {
+                    return "condition set element is too long"
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+// Audit label for an identifier in an error message: escaped,
+// and bounded, so a megabyte rule id cannot make validate (or
+// the JSON parser) build megabyte error strings.
+fn bounded_label(s: str) -> str {
+    if s.len() > 128 { return "<oversized>" }
+    audit_escape(s)
+}
+
+// Cycle and depth check over the inheritance graph in one
+// topological pass, O(nodes + edges) through adjacency maps: a
+// diamond graph costs its edges, never its exponentially many
+// paths, and no node ever rescans the edge list. Parents are
+// processed before the roles that inherit them, so each role's
+// longest chain is the max over its parents plus one; a chain
+// past max_role_depth is reported as soon as it is proven.
+// Returns "", "cycle", or "depth". Edges with empty or oversized
+// role names are skipped: validate already reports them as
+// invalid roles, and hashing megabyte names into the graph maps
+// is work the length cap exists to prevent.
+fn role_graph_problem(p: Policy) -> str {
+    let children = Map.new<str, Vec<str>>()
+    let remaining_parents = Map.new<str, u64>()
+    let nodes = Vec.new<str>()
+    for e in p.role_edges {
+        if e.role.is_empty() || e.role.len() > 128
+            || e.inherits.is_empty() || e.inherits.len() > 128 {
+            return ""
+        }
+        if remaining_parents.lookup(e.role) is .None {
+            remaining_parents.insert(e.role.clone(), 0)
+            nodes.push(e.role.clone())
+        }
+        if remaining_parents.lookup(e.inherits) is .None {
+            remaining_parents.insert(e.inherits.clone(), 0)
+            nodes.push(e.inherits.clone())
+        }
+        let bucket = children.lookup(e.inherits) ?? Vec.new<str>()
+        bucket.push(e.role.clone())
+        children.insert(e.inherits.clone(), bucket)
+        let count = remaining_parents.lookup(e.role) ?? 0
+        remaining_parents.insert(e.role.clone(), count + 1)
+    }
+    let depth = Map.new<str, u64>()
+    let queue = Vec.new<str>()
+    for node in nodes {
+        depth.insert(node.clone(), 0)
+        if (remaining_parents.lookup(node) ?? 0) == 0 {
+            queue.push(node.clone())
+        }
+    }
+    let processed: u64 = 0
+    let index: u64 = 0
+    loop {
+        if index >= queue.len() { break }
+        let parent = queue[index].clone()
+        processed = processed + 1
+        let parent_depth = depth.lookup(parent) ?? 0
+        for child in children.lookup(parent) ?? Vec.new<str>() {
+            if parent_depth + 1 > max_role_depth() { return "depth" }
+            let current = depth.lookup(child) ?? 0
+            if parent_depth + 1 > current {
+                depth.insert(child.clone(), parent_depth + 1)
+            }
+            let remaining = remaining_parents.lookup(child) ?? 0
+            let next = if remaining > 0 { remaining - 1 } else { 0 }
+            remaining_parents.insert(child.clone(), next)
+            if next == 0 { queue.push(child.clone()) }
+        }
+        index = index + 1
+    }
+    if processed < nodes.len() { return "cycle" }
+    ""
 }
 
 pub fn Policy.validate(p: Policy) -> Vec<str> {
     let problems = Vec.new<str>()
     if p.name.is_empty() { problems.push("policy name is empty") }
-    if has_control(p.name) {
-        problems.push("policy name contains control characters")
+    if p.name.len() > 256 { problems.push("policy name is too long") }
+    if has_control(p.name) || has_invisible(p.name) {
+        problems.push("policy name contains control or invisible characters")
     }
+    if p.version == 0 { problems.push("policy version must be at least 1") }
     let tenant_problem = tenant_id_error(p.tenant)
     if !tenant_problem.is_empty() {
         problems.push("policy ${tenant_problem}")
     }
-    let ids = Vec.new<str>()
+    // Size caps first, and stop there if exceeded: validating an
+    // oversized policy rule by rule (or tracing it) is exactly
+    // the work the caps exist to prevent.
+    if p.rules.len() > max_rules() {
+        problems.push("policy has too many rules (${p.rules.len()} > ${max_rules()})")
+    }
+    if p.role_edges.len() > max_role_edges() {
+        problems.push("policy has too many role inheritance edges (${p.role_edges.len()} > ${max_role_edges()})")
+    }
+    let total_conditions: u64 = 0
+    let total_obligations: u64 = 0
+    let total_selectors: u64 = 0
+    // Already over the rule cap: do not walk an unbounded rule
+    // list just to count it; the cap problem above decides.
+    let countable_rules = if p.rules.len() > max_rules() {
+        Vec.new<Rule>()
+    } else {
+        p.rules.clone()
+    }
+    for rule in countable_rules {
+        total_conditions = total_conditions + rule.conditions.len()
+        total_obligations = total_obligations + rule.obligations.len()
+        total_selectors = total_selectors + rule.roles.len()
+            + rule.actions.len() + rule.resources.len()
+        if rule.conditions.len() > max_conditions_per_rule() {
+            problems.push("rule ${bounded_label(rule.id)} has too many conditions (${rule.conditions.len()} > ${max_conditions_per_rule()})")
+        }
+        if rule.roles.len() > max_selectors_per_rule()
+            || rule.actions.len() > max_selectors_per_rule()
+            || rule.resources.len() > max_selectors_per_rule() {
+            problems.push("rule ${bounded_label(rule.id)} has too many selectors (max ${max_selectors_per_rule()} per kind)")
+        }
+        if rule.obligations.len() > max_obligations_per_rule() {
+            problems.push("rule ${bounded_label(rule.id)} has too many obligations (${rule.obligations.len()} > ${max_obligations_per_rule()})")
+        }
+    }
+    if total_conditions > max_total_conditions() {
+        problems.push("policy has too many conditions in total (${total_conditions} > ${max_total_conditions()})")
+    }
+    if total_obligations > max_total_obligations() {
+        problems.push("policy has too many obligations in total (${total_obligations} > ${max_total_obligations()})")
+    }
+    if total_selectors > max_total_selectors() {
+        problems.push("policy has too many selectors in total (${total_selectors} > ${max_total_selectors()})")
+    }
+    if !problems.is_empty() {
+        // Still report the basic identity problems collected above,
+        // but do not walk an oversized policy any further. (A
+        // policy with only a name/version/tenant problem and no
+        // cap problem falls through to full validation below.)
+        let capped = p.rules.len() > max_rules()
+            || p.role_edges.len() > max_role_edges()
+            || total_conditions > max_total_conditions()
+            || total_obligations > max_total_obligations()
+            || total_selectors > max_total_selectors()
+        if capped { return problems }
+        for rule in p.rules {
+            if rule.conditions.len() > max_conditions_per_rule()
+                || rule.roles.len() > max_selectors_per_rule()
+                || rule.actions.len() > max_selectors_per_rule()
+                || rule.resources.len() > max_selectors_per_rule()
+                || rule.obligations.len() > max_obligations_per_rule() {
+                return problems
+            }
+        }
+    }
+    let ids = Set.new<str>()
     for rule in p.rules {
         if rule.id.is_empty() { problems.push("a rule has an empty id") }
-        if has_control(rule.id) || rule.id.contains(" ") {
-            problems.push("rule id ${rule.id} contains whitespace or control characters")
+        if rule.id.len() > 128 { problems.push("rule id is too long") }
+        if has_control(rule.id) || has_invisible(rule.id) || rule.id.contains(" ") {
+            problems.push("rule id ${bounded_label(rule.id)} contains whitespace, control, or invisible characters")
         }
         if ids.contains(rule.id) {
-            problems.push("duplicate rule id: ${rule.id}")
+            problems.push("duplicate rule id: ${bounded_label(rule.id)}")
         } else {
-            ids.push(rule.id.clone())
+            ids.insert(rule.id.clone())
         }
         if rule.roles.is_empty() {
-            problems.push("rule ${rule.id} has an empty role selector")
+            problems.push("rule ${bounded_label(rule.id)} has an empty role selector")
         }
         for selector in rule.roles {
             let problem = role_selector_error(selector)
             if !problem.is_empty() {
-                problems.push("rule ${rule.id} role selector: ${problem}")
+                problems.push("rule ${bounded_label(rule.id)} role selector: ${problem}")
             }
         }
         if rule.actions.is_empty() {
-            problems.push("rule ${rule.id} has an empty action selector")
+            problems.push("rule ${bounded_label(rule.id)} has an empty action selector")
         }
         for selector in rule.actions {
             let problem = action_selector_error(selector)
             if !problem.is_empty() {
-                problems.push("rule ${rule.id} action selector: ${problem}")
+                problems.push("rule ${bounded_label(rule.id)} action selector: ${problem}")
             }
         }
         if rule.resources.is_empty() {
-            problems.push("rule ${rule.id} has an empty resource selector")
+            problems.push("rule ${bounded_label(rule.id)} has an empty resource selector")
         }
         for selector in rule.resources {
             let problem = resource_selector_error(selector)
             if !problem.is_empty() {
-                problems.push("rule ${rule.id} resource selector: ${problem}")
+                problems.push("rule ${bounded_label(rule.id)} resource selector: ${problem}")
             }
         }
         for c in rule.conditions {
             let problem = attr_key_error(c.attr)
             if !problem.is_empty() {
-                problems.push("rule ${rule.id} condition: ${problem}")
+                problems.push("rule ${bounded_label(rule.id)} condition: ${problem}")
+            }
+            let value_problem = condition_value_error(c)
+            if !value_problem.is_empty() {
+                problems.push("rule ${bounded_label(rule.id)} condition: ${value_problem}")
             }
         }
         for o in rule.obligations {
             if o.kind.is_empty() {
-                problems.push("rule ${rule.id} has an obligation with an empty kind")
+                problems.push("rule ${bounded_label(rule.id)} has an obligation with an empty kind")
             }
-            if has_control(o.kind) || has_control(o.detail) {
-                problems.push("rule ${rule.id} has an obligation with control characters")
+            if o.kind.len() > 128 || o.detail.len() > 512 {
+                problems.push("rule ${bounded_label(rule.id)} has an obligation that is too long")
+            }
+            if has_control(o.kind) || has_control(o.detail)
+                || has_invisible(o.kind) || has_invisible(o.detail) {
+                problems.push("rule ${bounded_label(rule.id)} has an obligation with control or invisible characters")
             }
         }
     }
@@ -1222,15 +3489,14 @@ pub fn Policy.validate(p: Policy) -> Vec<str> {
             problems.push("a role inheritance edge has an invalid role")
         }
         if e.role == e.inherits {
-            problems.push("role ${e.role} inherits from itself")
-        } else {
-            // A cycle exists when the parent can already reach the role.
-            let start = Vec.new<str>()
-            start.push(e.inherits.clone())
-            if p.effective_roles(start).contains(e.role) {
-                problems.push("role inheritance cycle through ${e.role} and ${e.inherits}")
-            }
+            problems.push("role ${bounded_label(e.role)} inherits from itself")
         }
+    }
+    let graph_problem = role_graph_problem(p)
+    if graph_problem == "cycle" {
+        problems.push("role inheritance cycle detected")
+    } else if graph_problem == "depth" {
+        problems.push("role inheritance chain deeper than ${max_role_depth()} edges")
     }
     problems
 }
@@ -1253,8 +3519,16 @@ fn json_escape(s: str) -> str {
             let hi = (b / 16).to_u64()
             let lo = (b % 16).to_u64()
             out.push("\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
-        } else {
+        } else if b < 128 {
             out.push(s[i..i + 1])
+            i = i + 1
+            continue
+        } else {
+            let width: u64 = if b >= 240 { 4 } else if b >= 224 { 3 } else { 2 }
+            if i + width > s.len() { width = s.len() - i }
+            out.push(s[i..i + width])
+            i = i + width
+            continue
         }
         i = i + 1
     }
@@ -1277,18 +3551,58 @@ fn json_value(value: AttrValue) -> str {
     }
 }
 
+// Serialise a policy. Returns "" when there is no faithful,
+// bounded document: over the count caps or the canonical byte
+// budget, or carrying an exists condition with a value (the
+// schema has no exists value, so emitting one would silently
+// rewrite the policy into a different, valid-looking one whose
+// fingerprint aliases the real exists policy). Duplicate rule
+// ids are emitted faithfully; parse_policy_json refuses them.
 pub fn policy_to_json(p: Policy) -> str {
-    let out = "{\"name\":${json_escape(p.name)},\"tenant_id\":${json_escape(p.tenant)},\"roles\":{"
+    if p.rules.len() > max_rules() || p.role_edges.len() > max_role_edges() {
+        return ""
+    }
+    let total_conditions: u64 = 0
+    let total_obligations: u64 = 0
+    let total_selectors: u64 = 0
+    for rule in p.rules {
+        total_conditions = total_conditions + rule.conditions.len()
+        total_obligations = total_obligations + rule.obligations.len()
+        total_selectors = total_selectors + rule.roles.len()
+            + rule.actions.len() + rule.resources.len()
+        if rule.conditions.len() > max_conditions_per_rule()
+            || rule.roles.len() > max_selectors_per_rule()
+            || rule.actions.len() > max_selectors_per_rule()
+            || rule.resources.len() > max_selectors_per_rule()
+            || rule.obligations.len() > max_obligations_per_rule() {
+            return ""
+        }
+    }
+    if total_conditions > max_total_conditions()
+        || total_obligations > max_total_obligations()
+        || total_selectors > max_total_selectors() {
+        return ""
+    }
+    let canonical_problem = canonical_policy_problem(p)
+    if canonical_problem == "canonical policy is too large"
+        || canonical_problem
+            == "exists condition with a value has no canonical form" {
+        return ""
+    }
+    let out = "{\"name\":${json_escape(p.name)},\"tenant_id\":${json_escape(p.tenant)},\"version\":${p.version},\"roles\":{"
     let children = Vec.new<str>()
+    let parents_by_child = Map.new<str, Vec<str>>()
     for e in p.role_edges {
-        if !children.contains(e.role) { children.push(e.role.clone()) }
+        if parents_by_child.lookup(e.role) is .None {
+            children.push(e.role.clone())
+        }
+        let parents = parents_by_child.lookup(e.role) ?? Vec.new<str>()
+        parents.push(e.inherits.clone())
+        parents_by_child.insert(e.role.clone(), parents)
     }
     let role_parts = Vec.new<str>()
     for child in children {
-        let parents = Vec.new<str>()
-        for e in p.role_edges {
-            if e.role == child { parents.push(e.inherits.clone()) }
-        }
+        let parents = parents_by_child.lookup(child) ?? Vec.new<str>()
         role_parts.push("${json_escape(child)}:${json_str_array(parents)}")
     }
     out.push(std.text.join(role_parts, ","))
@@ -1302,7 +3616,11 @@ pub fn policy_to_json(p: Policy) -> str {
         text.push(",\"conditions\":[")
         let cond_parts = Vec.new<str>()
         for c in rule.conditions {
-            cond_parts.push("{\"attr\":${json_escape(c.attr)},\"op\":${json_escape(op_name(c.op))},\"value\":${json_value(c.value)}}")
+            if c.op is .Exists {
+                cond_parts.push("{\"attr\":${json_escape(c.attr)},\"op\":\"exists\"}")
+            } else {
+                cond_parts.push("{\"attr\":${json_escape(c.attr)},\"op\":${json_escape(op_name(c.op))},\"value\":${json_value(c.value)}}")
+            }
         }
         text.push(std.text.join(cond_parts, ","))
         text.push("],\"obligations\":[")
@@ -1315,6 +3633,85 @@ pub fn policy_to_json(p: Policy) -> str {
         rule_parts.push(text)
     }
     out.push(std.text.join(rule_parts, ","))
+    out.push("]}")
+    out
+}
+
+fn sha256_hex(text: str) -> str {
+    hex_digest(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+fn sorted_unique(values: Vec<str>) -> Vec<str> {
+    let sorted = values.clone()
+    sorted.sort()
+    let out = Vec.new<str>()
+    for v in sorted {
+        if out.is_empty() || out[out.len() - 1] != v {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+fn canonical_value(value: AttrValue) -> str {
+    match value {
+        AttrValue.StrSet { v } => json_str_array(sorted_unique(v)),
+        _ => json_value(value),
+    }
+}
+
+// One rule in canonical form: selectors, conditions, and
+// obligations sorted and deduplicated, so the text depends only
+// on what the rule decides.
+fn canonical_rule_json(rule: Rule) -> str {
+    let cond_parts = Vec.new<str>()
+    for c in rule.conditions {
+        if c.op is .Exists {
+            cond_parts.push("{\"attr\":${json_escape(c.attr)},\"op\":\"exists\"}")
+        } else {
+            cond_parts.push("{\"attr\":${json_escape(c.attr)},\"op\":${json_escape(op_name(c.op))},\"value\":${canonical_value(c.value)}}")
+        }
+    }
+    let obligation_parts = Vec.new<str>()
+    for o in rule.obligations {
+        obligation_parts.push("{\"kind\":${json_escape(o.kind)},\"detail\":${json_escape(o.detail)}}")
+    }
+    let text = "{\"id\":${json_escape(rule.id)},\"effect\":${json_escape(effect_name(rule.effect))}"
+    text.push(",\"roles\":${json_str_array(sorted_unique(rule.roles))}")
+    text.push(",\"actions\":${json_str_array(sorted_unique(rule.actions))}")
+    text.push(",\"resources\":${json_str_array(sorted_unique(rule.resources))}")
+    text.push(",\"conditions\":[${std.text.join(sorted_unique(cond_parts), ",")}]")
+    text.push(",\"obligations\":[${std.text.join(sorted_unique(obligation_parts), ",")}]")
+    text.push("}")
+    text
+}
+
+// The canonical policy document the fingerprint hashes. Same
+// shape as policy_to_json, but every unordered collection is
+// sorted and deduplicated. policy_to_json itself keeps author
+// order for round-tripping; only the fingerprint canonicalizes.
+fn canonical_policy_json(p: Policy) -> str {
+    let out = "{\"name\":${json_escape(p.name)},\"tenant_id\":${json_escape(p.tenant)},\"version\":${p.version},\"roles\":{"
+    let children = Vec.new<str>()
+    let parents_by_child = Map.new<str, Vec<str>>()
+    for e in p.role_edges {
+        children.push(e.role.clone())
+        let parents = parents_by_child.lookup(e.role) ?? Vec.new<str>()
+        parents.push(e.inherits.clone())
+        parents_by_child.insert(e.role.clone(), parents)
+    }
+    let role_parts = Vec.new<str>()
+    for child in sorted_unique(children) {
+        let parents = parents_by_child.lookup(child) ?? Vec.new<str>()
+        role_parts.push("${json_escape(child)}:${json_str_array(sorted_unique(parents))}")
+    }
+    out.push(std.text.join(role_parts, ","))
+    out.push("},\"rules\":[")
+    let rule_parts = Vec.new<str>()
+    for rule in p.rules {
+        rule_parts.push(canonical_rule_json(rule))
+    }
+    out.push(std.text.join(sorted_unique(rule_parts), ","))
     out.push("]}")
     out
 }
@@ -1335,26 +3732,29 @@ fn node_keys(node: std.json.DocNode) -> Vec<str> {
 // "effect" or "tenant_id" is ambiguous across parsers and must
 // never be resolved by first-wins or last-wins.
 fn unknown_key(node: std.json.DocNode, allowed: Vec<str>, context: str) -> str {
-    let seen = Vec.new<str>()
+    let seen = Set.new<str>()
     for key in node_keys(node) {
         if seen.contains(key) {
-            return "${context} has a duplicate key: ${key}"
+            return "${context} has a duplicate key: ${bounded_label(key)}"
         }
-        seen.push(key.clone())
+        seen.insert(key.clone())
         if !allowed.contains(key) {
-            return "${context} has an unknown key: ${key}"
+            return "${context} has an unknown key: ${bounded_label(key)}"
         }
     }
     ""
 }
 
 fn duplicate_key(node: std.json.DocNode, context: str) -> str {
-    let seen = Vec.new<str>()
+    // Set membership, not a Vec scan: the roles object may carry
+    // 1024 long common-prefix keys, and a quadratic duplicate
+    // check over them is parser work an attacker controls.
+    let seen = Set.new<str>()
     for key in node_keys(node) {
         if seen.contains(key) {
-            return "${context} has a duplicate key: ${key}"
+            return "${context} has a duplicate key: ${bounded_label(key)}"
         }
-        seen.push(key.clone())
+        seen.insert(key.clone())
     }
     ""
 }
@@ -1362,6 +3762,9 @@ fn duplicate_key(node: std.json.DocNode, context: str) -> str {
 fn node_str_array(node: std.json.DocNode, context: str) -> Result<Vec<str>, str> {
     if !node.is_array() {
         return .Err("${context} must be an array of strings")
+    }
+    if node.len() > max_set_elements() {
+        return .Err("${context} has too many entries")
     }
     let out = Vec.new<str>()
     let i: u64 = 0
@@ -1407,13 +3810,13 @@ fn node_attr_value(node: std.json.DocNode, context: str) -> Result<AttrValue, st
 
 fn parse_condition(node: std.json.DocNode, rule_id: str) -> Result<Condition, str> {
     if !node.is_object() {
-        return .Err("rule ${rule_id} has a condition that is not an object")
+        return .Err("rule ${bounded_label(rule_id)} has a condition that is not an object")
     }
     let allowed = Vec.new<str>()
     allowed.push("attr")
     allowed.push("op")
     allowed.push("value")
-    let bad = unknown_key(node, allowed, "condition of rule ${rule_id}")
+    let bad = unknown_key(node, allowed, "condition of rule ${bounded_label(rule_id)}")
     if !bad.is_empty() { return .Err(bad) }
     let attr_node = node.get("attr")
     let attr: Option<str> = match attr_node {
@@ -1421,7 +3824,7 @@ fn parse_condition(node: std.json.DocNode, rule_id: str) -> Result<Condition, st
         .None => .None,
     }
     if attr is .None || (attr ?? "").is_empty() {
-        return .Err("rule ${rule_id} has a condition without a string attr")
+        return .Err("rule ${bounded_label(rule_id)} has a condition without a string attr")
     }
     let op_node = node.get("op")
     let op_text: Option<str> = match op_node {
@@ -1430,18 +3833,21 @@ fn parse_condition(node: std.json.DocNode, rule_id: str) -> Result<Condition, st
     }
     let op = parse_op(op_text ?? "")
     if op is .None {
-        return .Err("rule ${rule_id} has a condition with an unknown op: ${op_text ?? ""}")
+        return .Err("rule ${bounded_label(rule_id)} has a condition with an unknown op: ${bounded_label(op_text ?? "")}")
     }
     let value_node = node.get("value")
+    if (op ?? Op.Eq) is .Exists && value_node is .Some(_) {
+        return .Err("rule ${bounded_label(rule_id)} has an exists condition with a value; exists takes no value")
+    }
     if value_node is .None {
         if (op ?? Op.Eq) is .Exists {
             return .Ok(cond_exists(attr ?? ""))
         }
-        return .Err("rule ${rule_id} has a condition without a value")
+        return .Err("rule ${bounded_label(rule_id)} has a condition without a value")
     }
     let value = node_attr_value(
         match value_node { .Some(v) => v, .None => node },
-        "condition value of rule ${rule_id}",
+        "condition value of rule ${bounded_label(rule_id)}",
     )
     match value {
         .Ok(v) => .Ok(Condition.new(attr ?? "", op ?? Op.Eq, v)),
@@ -1483,23 +3889,26 @@ fn parse_rule(node: std.json.DocNode) -> Result<Rule, str> {
     } else if (effect_text ?? "") == "deny" {
         rule.effect = Effect.Deny
     } else {
-        return .Err("rule ${rule_id} has an unknown effect: ${effect_text ?? ""}")
+        return .Err("rule ${bounded_label(rule_id)} has an unknown effect: ${bounded_label(effect_text ?? "")}")
     }
     for field in ["roles", "actions", "resources"] {
         let selector_node = node.get(field)
         if selector_node is .None {
-            return .Err("rule ${rule_id} needs a ${field} array")
+            return .Err("rule ${bounded_label(rule_id)} needs a ${field} array")
         }
         let selectors = node_str_array(
             match selector_node { .Some(v) => v, .None => node },
-            "${field} of rule ${rule_id}",
+            "${field} of rule ${bounded_label(rule_id)}",
         )
         let values = match selectors {
             .Ok(v) => v,
             .Err(m) => return .Err(m),
         }
         if values.is_empty() {
-            return .Err("rule ${rule_id} has an empty ${field} array")
+            return .Err("rule ${bounded_label(rule_id)} has an empty ${field} array")
+        }
+        if values.len() > max_selectors_per_rule() {
+            return .Err("rule ${bounded_label(rule_id)} has too many ${field} selectors")
         }
         if field == "roles" { rule.roles = values.clone() }
         if field == "actions" { rule.actions = values.clone() }
@@ -1508,7 +3917,10 @@ fn parse_rule(node: std.json.DocNode) -> Result<Rule, str> {
     let conditions_node = node.get("conditions")
     if conditions_node is .Some(conditions) {
         if !conditions.is_array() {
-            return .Err("conditions of rule ${rule_id} must be an array")
+            return .Err("conditions of rule ${bounded_label(rule_id)} must be an array")
+        }
+        if conditions.len() > max_conditions_per_rule() {
+            return .Err("rule ${bounded_label(rule_id)} has too many conditions")
         }
         let i: u64 = 0
         loop {
@@ -1528,7 +3940,10 @@ fn parse_rule(node: std.json.DocNode) -> Result<Rule, str> {
     let obligations_node = node.get("obligations")
     if obligations_node is .Some(obligations) {
         if !obligations.is_array() {
-            return .Err("obligations of rule ${rule_id} must be an array")
+            return .Err("obligations of rule ${bounded_label(rule_id)} must be an array")
+        }
+        if obligations.len() > max_obligations_per_rule() {
+            return .Err("rule ${bounded_label(rule_id)} has too many obligations")
         }
         let i: u64 = 0
         loop {
@@ -1536,12 +3951,12 @@ fn parse_rule(node: std.json.DocNode) -> Result<Rule, str> {
             let elem = obligations.at(i)
             let item = match elem { .Some(v) => v, .None => obligations }
             if !item.is_object() {
-                return .Err("each obligation of rule ${rule_id} must be an object")
+                return .Err("each obligation of rule ${bounded_label(rule_id)} must be an object")
             }
             let obligation_allowed = Vec.new<str>()
             obligation_allowed.push("kind")
             obligation_allowed.push("detail")
-            let obligation_bad = unknown_key(item, obligation_allowed, "obligation of rule ${rule_id}")
+            let obligation_bad = unknown_key(item, obligation_allowed, "obligation of rule ${bounded_label(rule_id)}")
             if !obligation_bad.is_empty() { return .Err(obligation_bad) }
             let kind_node = item.get("kind")
             let kind: Option<str> = match kind_node {
@@ -1549,7 +3964,7 @@ fn parse_rule(node: std.json.DocNode) -> Result<Rule, str> {
                 .None => .None,
             }
             if kind is .None || (kind ?? "").is_empty() {
-                return .Err("each obligation of rule ${rule_id} needs a non-empty string kind")
+                return .Err("each obligation of rule ${bounded_label(rule_id)} needs a non-empty string kind")
             }
             let detail_node = item.get("detail")
             let detail: Option<str> = match detail_node {
@@ -1557,7 +3972,7 @@ fn parse_rule(node: std.json.DocNode) -> Result<Rule, str> {
                 .None => .Some(""),
             }
             if detail is .None {
-                return .Err("obligation detail of rule ${rule_id} must be a string")
+                return .Err("obligation detail of rule ${bounded_label(rule_id)} must be a string")
             }
             rule.add_obligation(Obligation.new(kind ?? "", detail ?? ""))
             i = i + 1
@@ -1568,12 +3983,13 @@ fn parse_rule(node: std.json.DocNode) -> Result<Rule, str> {
 
 // Parse a policy document. Strict by design: unknown or duplicate
 // keys, wrong types, unknown effects or operators, duplicate rule
-// ids, empty selectors, and a missing or malformed tenant_id are
-// all errors, never silent defaults. A policy that loads is a
-// policy that validates.
+// ids, empty selectors, a missing or malformed tenant_id, a
+// non-positive version, and any size-cap excess are all errors,
+// never silent defaults. A policy that loads is a policy that
+// validates. "version" is optional and defaults to 1.
 //
 // {
-//   "name": "docs", "tenant_id": "tenant-a",
+//   "name": "docs", "tenant_id": "tenant-a", "version": 3,
 //   "roles": { "admin": ["editor"], "editor": ["viewer"] },
 //   "rules": [
 //     { "id": "editor-read", "effect": "permit", "roles": ["editor"],
@@ -1582,9 +3998,105 @@ fn parse_rule(node: std.json.DocNode) -> Result<Rule, str> {
 //       "obligations": [{ "kind": "log", "detail": "access" }] }
 //   ]
 // }
+// Bracket depth of a JSON text, ignoring brackets inside strings.
+// Checked before parsing so the depth guarantee does not depend
+// on the underlying parser's recursion behaviour.
+fn json_depth_exceeded(text: str) -> bool {
+    let depth: u64 = 0
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if in_string {
+            if escaped { escaped = false }
+            else if b == 92 { escaped = true }
+            else if b == 34 { in_string = false }
+        } else if b == 34 {
+            in_string = true
+        } else if b == 123 || b == 91 {
+            depth = depth + 1
+            if depth > max_json_depth() { return true }
+        } else if b == 125 || b == 93 {
+            if depth > 0 { depth = depth - 1 }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// A lone \uD800-\uDFFF escape is not a Unicode scalar value.
+// Parsers that silently substitute U+FFFD would let two
+// different documents (or a document and its re-serialisation)
+// alias to the same policy text and fingerprint, so unpaired
+// surrogates are refused before parsing. Proper pairs pass.
+fn json_lone_surrogate(text: str) -> bool {
+    let in_string = false
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if !in_string {
+            if b == 34 { in_string = true }
+            i = i + 1
+            continue
+        }
+        if b == 34 { in_string = false; i = i + 1; continue }
+        if b != 92 { i = i + 1; continue }
+        // Escape sequence inside a string.
+        if i + 1 >= text.len() { return false }
+        if text.byte(i + 1) != 117 { i = i + 2; continue }
+        if i + 5 >= text.len() { return false }
+        let code = hex4(text, i + 2)
+        if code < 0 { i = i + 2; continue }
+        if code >= 55296 && code <= 56319 {
+            // High surrogate: only a following \uDC00-\uDFFF
+            // escape completes it.
+            if i + 11 < text.len() && text.byte(i + 6) == 92
+                && text.byte(i + 7) == 117 {
+                let low = hex4(text, i + 8)
+                if low >= 56320 && low <= 57343 {
+                    i = i + 12
+                    continue
+                }
+            }
+            return true
+        }
+        if code >= 56320 && code <= 57343 { return true }
+        i = i + 6
+    }
+    false
+}
+
+fn hex4(text: str, start: u64) -> i64 {
+    let value: i64 = 0
+    let k: u64 = 0
+    loop {
+        if k >= 4 { break }
+        let b = text.byte(start + k)
+        let digit: i64 = -1
+        if b >= 48 && b <= 57 { digit = (b - 48).to_i64() }
+        else if b >= 97 && b <= 102 { digit = (b - 87).to_i64() }
+        else if b >= 65 && b <= 70 { digit = (b - 55).to_i64() }
+        if digit < 0 { return -1 }
+        value = value * 16 + digit
+        k = k + 1
+    }
+    value
+}
+
 pub fn parse_policy_json(text: str) -> Result<Policy, str> {
     if text.is_empty() { return .Err("policy json is empty") }
+    // Size first: no scan of an oversized document, however
+    // cheap per byte, before the cap that refuses it.
     if text.len() > 1000000 { return .Err("policy json is too large") }
+    if json_lone_surrogate(text) {
+        return .Err("policy json contains a lone surrogate escape")
+    }
+    if json_depth_exceeded(text) {
+        return .Err("policy json is nested deeper than ${max_json_depth()} levels")
+    }
     let parsed = (try std.json.Doc.parse(text)).ok()
     if parsed is .None { return .Err("policy json is malformed") }
     let doc = match parsed { .Some(v) => v, .None => return .Err("policy json is malformed") }
@@ -1593,6 +4105,7 @@ pub fn parse_policy_json(text: str) -> Result<Policy, str> {
     let allowed = Vec.new<str>()
     allowed.push("name")
     allowed.push("tenant_id")
+    allowed.push("version")
     allowed.push("roles")
     allowed.push("rules")
     let bad = unknown_key(root, allowed, "policy")
@@ -1617,11 +4130,29 @@ pub fn parse_policy_json(text: str) -> Result<Policy, str> {
     if !tenant_problem.is_empty() {
         return .Err("policy ${tenant_problem}")
     }
-    let policy = Policy.new(name ?? "", tenant_id ?? "")
+    // Version is optional for documents written before it existed
+    // (they load as version 1); when present it must be a positive
+    // integer, never a string or a silent default.
+    let version: u64 = 1
+    let version_node = root.get("version")
+    if version_node is .Some(node) {
+        if !node.is_number() {
+            return .Err("policy version must be a positive integer")
+        }
+        let parsed_version = node.as_i64()
+        if parsed_version is .None || (parsed_version ?? 0) < 1 {
+            return .Err("policy version must be a positive integer")
+        }
+        version = (parsed_version ?? 1).to_u64()
+    }
+    let policy = Policy.new_with_version(name ?? "", tenant_id ?? "", version)
     let roles_node = root.get("roles")
     if roles_node is .Some(roles) {
         if !roles.is_object() {
             return .Err("roles must be an object mapping a role to inherited roles")
+        }
+        if roles.len() > max_role_edges() {
+            return .Err("policy has too many role inheritance edges")
         }
         let roles_bad = duplicate_key(roles, "roles")
         if !roles_bad.is_empty() { return .Err(roles_bad) }
@@ -1629,14 +4160,28 @@ pub fn parse_policy_json(text: str) -> Result<Policy, str> {
             let parents_node = roles.get(role)
             let parents = node_str_array(
                 match parents_node { .Some(v) => v, .None => roles },
-                "inherited roles of ${role}",
+                "inherited roles of ${audit_escape(role)}",
             )
             let values = match parents {
                 .Ok(v) => v,
                 .Err(m) => return .Err(m),
             }
+            // Deduplicate this role's parents before inherit:
+            // duplicate edges are a semantic alias (same
+            // fingerprint), but inherit dedupes by scanning the
+            // edge list, so a document repeating one parent
+            // 200 times under each of 1024 roles would force
+            // ~10^8 edge comparisons from under 1 MB of JSON.
+            // After this, every inherit call adds a new edge
+            // or trips the edge cap, bounding the calls.
+            let seen_parents = Set.new<str>()
             for parent in values {
+                if seen_parents.contains(parent) { continue }
+                seen_parents.insert(parent.clone())
                 policy.inherit(role, parent)
+                if policy.role_edges.len() > max_role_edges() {
+                    return .Err("policy has too many role inheritance edges")
+                }
             }
         }
     }
@@ -1644,6 +4189,9 @@ pub fn parse_policy_json(text: str) -> Result<Policy, str> {
     if rules_node is .None { return .Err("policy needs a rules array") }
     let rules = match rules_node { .Some(v) => v, .None => root }
     if !rules.is_array() { return .Err("rules must be an array") }
+    if rules.len() > max_rules() {
+        return .Err("policy has too many rules")
+    }
     let i: u64 = 0
     loop {
         if i >= rules.len() { break }
