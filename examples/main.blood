@@ -8,25 +8,19 @@ namespace bloodstack_authz
 // case, tenant isolation decides the third, and every decision
 // prints its full explanation with policy version and expiry.
 
-priv fn example_request(frozen: bool) -> Request {
+// Builder refusal is fatal to the example, never papered over with
+// a hand-built struct literal: copying that fallback into real code
+// would bypass the provenance boundary the builders exist for.
+priv fn example_request(frozen: bool) -> Option<Request> {
     let roles = Vec.new<str>()
     roles.push("editor")
     let principal = match AuthenticatedSubject.new("ana", "tenant-a", roles) {
         .Ok(v) => v,
-        .Err(_) => AuthenticatedSubject {
-            subject_id: "ana",
-            tenant: "tenant-a",
-            role_names: Vec.new<str>(),
-            subject_attrs: Vec.new<Attr>(),
-        },
+        .Err(_) => return .None,
     }
     let snapshot = match ResourceSnapshot.new("tenant-a", "docs/spec") {
         .Ok(v) => v,
-        .Err(_) => ResourceSnapshot {
-            tenant: "tenant-a",
-            resource_id: "docs/spec",
-            resource_attrs: Vec.new<Attr>(),
-        },
+        .Err(_) => return .None,
     }
     let refused = snapshot.set_attr(attr_bool("resource.frozen", frozen))
     let context = ServerContext.new()
@@ -35,7 +29,7 @@ priv fn example_request(frozen: bool) -> Request {
         // Attribute refusal is a programming error in this example;
         // the request below simply evaluates without them.
     }
-    Request.new(principal, "doc:write", snapshot, context)
+.Some(Request.new(principal, "doc:write", snapshot, context))
 }
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -45,15 +39,22 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         std.sys.Stdio.write_out("policy error: ${msg}\n")?
         return
     }
-    let policy = match parsed { .Ok(p) => p, .Err(_) => Policy.new("empty", "tenant-a") }
+    let policy = match parsed { .Ok(p) => p, .Err(_) => return }
 
     // Time-bound decision: pending obligations gate is_permit, so
     // discharge each by name (here: pretend the log write and the
     // owner notification happened) and check the decision against
     // the active policy at the moment of acting.
     let now: i64 = 1700000000
+    let write_request = match example_request(false) {
+        .Some(r) => r,
+        .None => {
+            std.sys.Stdio.write_out("request builder refused\n")?
+            return
+        },
+    }
     let decision = policy.evaluate_at(
-        example_request(false), Evaluation.new("example-write", now, 60))
+        write_request, Evaluation.new("example-write", now, 60))
     let logged = decision.discharge("log", "write")
     let notified = decision.discharge("notify", "owner")
     if !logged.is_empty() || !notified.is_empty()
@@ -64,8 +65,15 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(decision.explain())?
     std.sys.Stdio.write_out("\n")?
 
+    let frozen_request = match example_request(true) {
+        .Some(r) => r,
+        .None => {
+            std.sys.Stdio.write_out("request builder refused\n")?
+            return
+        },
+    }
     std.sys.Stdio.write_out(policy.evaluate_at(
-        example_request(true), Evaluation.new("example-frozen", now, 60)).explain())?
+        frozen_request, Evaluation.new("example-frozen", now, 60)).explain())?
     std.sys.Stdio.write_out("\n")?
 
     // An admin of tenant-b against tenant-a's policy: denied by
@@ -74,19 +82,16 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     roles.push("admin")
     let foreign = match AuthenticatedSubject.new("mallory", "tenant-b", roles) {
         .Ok(v) => v,
-        .Err(_) => AuthenticatedSubject {
-            subject_id: "mallory",
-            tenant: "tenant-b",
-            role_names: Vec.new<str>(),
-            subject_attrs: Vec.new<Attr>(),
+        .Err(_) => {
+            std.sys.Stdio.write_out("request builder refused\n")?
+            return
         },
     }
     let snapshot = match ResourceSnapshot.new("tenant-b", "docs/spec") {
         .Ok(v) => v,
-        .Err(_) => ResourceSnapshot {
-            tenant: "tenant-b",
-            resource_id: "docs/spec",
-            resource_attrs: Vec.new<Attr>(),
+        .Err(_) => {
+            std.sys.Stdio.write_out("request builder refused\n")?
+            return
         },
     }
     let request = Request.new(foreign, "doc:read", snapshot, ServerContext.new())
