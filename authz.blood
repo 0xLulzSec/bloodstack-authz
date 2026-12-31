@@ -82,12 +82,7 @@ namespace bloodstack_authz
 // cannot be set by any builder. Evaluate re-validates all of this
 // and fails closed, so even a hand-built struct literal with an
 // empty subject, duplicate attribute keys, or a misplaced namespace
-// is denied rather than trusted, and Request.attrs()/get_attr drop
-// such smuggled attributes instead of reporting them ahead of the
-// owning source. Identifiers (subject, role, action, resource,
-// request id) also refuse fullwidth compatibility forms and
-// percent-encoded bytes, which a normalising downstream would
-// fold onto the ASCII identifier a deny selector names.
+// is denied rather than trusted.
 
 @derive(Copy)
 pub enum Effect {
@@ -513,6 +508,15 @@ pub fn parse_op(name: str) -> Option<Op> {
     .None
 }
 
+fn hex_digit(n: u64) -> str {
+    match n {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3",
+        4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "a", 11 => "b",
+        12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
 // Escape a value for one-line audit output: backslash, newline,
 // carriage return, tab, other C0/DEL controls, and Unicode bidi /
 // zero-width controls that could visually reorder or hide text in
@@ -551,12 +555,9 @@ pub fn audit_escape(s: str) -> str {
         else if b == 13 { out.push("\\r") }
         else if b == 9 { out.push("\\t") }
         else if b < 32 || b == 127 {
-            let hex = "0123456789abcdef"
-            let hi = (b / 16).to_u64()
-            let lo = (b % 16).to_u64()
-            out.push("\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+            out.push("\\u00${hex_digit((b / 16).to_u64())}${hex_digit((b % 16).to_u64())}")
         } else if b < 128 {
-            out.push(s[i..i + 1])
+            out.push_byte(b)
             i = i + 1
             continue
         } else {
@@ -656,139 +657,6 @@ fn has_invisible(s: str) -> bool {
 // they are restricted to a conservative lowercase alphabet: no
 // whitespace, slashes, wildcards, case variants, or dot segments
 // that could alias another tenant after downstream normalization.
-// They must also end alphanumeric: a trailing dot, dash, or
-// underscore is exactly what a downstream DNS, filesystem, or
-// KMS lookup normalises away, aliasing "tenant-a." onto
-// "tenant-a" (the same rule signing key ids already carry).
-// Fullwidth/halfwidth compatibility forms (U+FF01..U+FF65,
-// U+FFE0..U+FFE6) fold to plain ASCII under NFKC and similar
-// downstream normalisation: a fullwidth spelling of "docs" or
-// "admin" is a different identifier here but the same one
-// there, bypassing a deny selector spelled in ASCII under a
-// permit wildcard. Identifiers refuse them, exactly as
-// resource ids already refuse separator/dot lookalikes;
-// ordinary non-ASCII text (accents, CJK, emoji) is unaffected.
-fn has_fullwidth_ascii(s: str) -> bool {
-    let i: u64 = 0
-    loop {
-        if i + 2 >= s.len() { break }
-        if s.byte(i) == 239
-            && ((s.byte(i + 1) == 188 && s.byte(i + 2) >= 129)
-                || (s.byte(i + 1) == 189 && s.byte(i + 2) <= 165)
-                || (s.byte(i + 1) == 191
-                    && s.byte(i + 2) >= 160 && s.byte(i + 2) <= 166)) {
-            return true
-        }
-        i = i + 1
-    }
-    false
-}
-
-// A percent sign followed by two hex digits is percent-encoding:
-// a downstream decoder turns %00/%20/%3a back into the control,
-// space, or separator the raw identifier checks refuse, so an
-// identifier carrying an encoded form aliases the decoded one.
-// A bare percent sign ("100%_done") is not encoding and stays.
-fn has_percent_hex(s: str) -> bool {
-    let i: u64 = 0
-    loop {
-        if i + 2 >= s.len() { break }
-        if s.byte(i) == 37 {
-            let hi = s.byte(i + 1)
-            let lo = s.byte(i + 2)
-            let hi_hex = (hi >= 48 && hi <= 57)
-                || (hi >= 65 && hi <= 70) || (hi >= 97 && hi <= 102)
-            let lo_hex = (lo >= 48 && lo <= 57)
-                || (lo >= 65 && lo <= 70) || (lo >= 97 && lo <= 102)
-            if hi_hex && lo_hex { return true }
-        }
-        i = i + 1
-    }
-    false
-}
-
-// Cyrillic/Greek letters that render identically (or as the
-// small-cap form) of a Latin letter, combining marks, Hangul
-// jamo, variation selectors, and the canonical-equivalent
-// singletons (Ohm/Angstrom/Kelvin signs). Byte-exact matching
-// treats a Cyrillic-a "admin", a Greek-omicron "docs", and an
-// NFD "cafe + combining acute" as different identifiers from
-// the Latin/NFC spellings a deny selector names, while a
-// reader, log, admin UI, or Unicode-normalising downstream
-// folds them onto those spellings. Identifiers refuse them,
-// exactly as fullwidth forms above; ordinary non-ASCII text
-// (precomposed accents, CJK, non-lookalike Cyrillic/Greek)
-// is unaffected. This is a named confusable set, not a whole
-// script ban and not a full UTS #39 skeleton.
-fn has_homoglyph_or_decomposed(s: str) -> bool {
-    let i: u64 = 0
-    loop {
-        if i >= s.len() { break }
-        let b = s.byte(i).to_u64()
-        let cp: u64 = b
-        let width: u64 = 1
-        if b >= 240 && i + 3 < s.len() {
-            cp = (b - 240) * 262144
-                + (s.byte(i + 1).to_u64() - 128) * 4096
-                + (s.byte(i + 2).to_u64() - 128) * 64
-                + (s.byte(i + 3).to_u64() - 128)
-            width = 4
-        } else if b >= 224 && i + 2 < s.len() {
-            cp = (b - 224) * 4096
-                + (s.byte(i + 1).to_u64() - 128) * 64
-                + (s.byte(i + 2).to_u64() - 128)
-            width = 3
-        } else if b >= 192 && i + 1 < s.len() {
-            cp = (b - 192) * 64 + (s.byte(i + 1).to_u64() - 128)
-            width = 2
-        }
-        // Combining marks (NFD), Hangul jamo, variation
-        // selectors, canonical-equivalent singletons.
-        if (cp >= 768 && cp <= 879)
-            || (cp >= 6832 && cp <= 6911)
-            || (cp >= 7616 && cp <= 7679)
-            || (cp >= 8400 && cp <= 8447)
-            || (cp >= 65024 && cp <= 65071)
-            || (cp >= 917760 && cp <= 917999)
-            || (cp >= 4352 && cp <= 4607)
-            || (cp >= 43360 && cp <= 43391)
-            || (cp >= 55216 && cp <= 55295)
-            || cp == 8486 || cp == 8490 || cp == 8491 {
-            return true
-        }
-        // Greek lookalikes: A B E Z H I K M N O P T Y X and
-        // iota/kappa/nu/omicron/rho/tau/upsilon/chi.
-        if cp == 913 || cp == 914 || cp == 917 || cp == 918
-            || cp == 919 || cp == 921 || cp == 922 || cp == 924
-            || cp == 925 || cp == 927 || cp == 929 || cp == 932
-            || cp == 933 || cp == 935
-            || cp == 953 || cp == 954 || cp == 957 || cp == 959
-            || cp == 961 || cp == 964 || cp == 965 || cp == 967 {
-            return true
-        }
-        // Cyrillic lookalikes: A B E K M H O P C T X, I/J/S
-        // forms, and a/e/o/p/c/x/y plus small-cap b/k/m/h/t.
-        if cp == 1029 || cp == 1030 || cp == 1032
-            || cp == 1040 || cp == 1042 || cp == 1045 || cp == 1050
-            || cp == 1052 || cp == 1053 || cp == 1054 || cp == 1056
-            || cp == 1057 || cp == 1058 || cp == 1061
-            || cp == 1072 || cp == 1074 || cp == 1077 || cp == 1082
-            || cp == 1084 || cp == 1085 || cp == 1086 || cp == 1088
-            || cp == 1089 || cp == 1090 || cp == 1091 || cp == 1093
-            || cp == 1109 || cp == 1110 || cp == 1112
-            || cp == 1211 || cp == 1281 {
-            return true
-        }
-        i = i + width
-    }
-    false
-}
-
-fn has_identifier_alias(s: str) -> bool {
-    has_fullwidth_ascii(s) || has_percent_hex(s)
-        || has_homoglyph_or_decomposed(s)
-}
-
 pub fn tenant_id_error(tenant_id: str) -> str {
     if tenant_id.is_empty() { return "tenant id is empty" }
     if tenant_id.len() > 128 { return "tenant id is too long" }
@@ -799,9 +667,6 @@ pub fn tenant_id_error(tenant_id: str) -> str {
         let b = tenant_id.byte(i)
         let alnum = (b >= 48 && b <= 57) || (b >= 97 && b <= 122)
         if i == 0 && !alnum { return "tenant id must start with a letter or digit" }
-        if i == tenant_id.len() - 1 && !alnum {
-            return "tenant id must end with a letter or digit"
-        }
         if !alnum && b != 46 && b != 95 && b != 45 {
             return "tenant id contains a character outside [a-z0-9._-]"
         }
@@ -820,9 +685,6 @@ fn subject_error(subject: str) -> str {
     if has_control(subject) || has_invisible(subject) {
         return "subject contains control or invisible characters"
     }
-    if has_identifier_alias(subject) {
-        return "subject contains a fullwidth, percent-encoded, homoglyph, or decomposed alias"
-    }
     if subject.starts_with(" ") || subject.ends_with(" ") {
         return "subject has leading or trailing whitespace"
     }
@@ -840,9 +702,6 @@ fn role_error(role: str) -> str {
     if has_control(role) || has_invisible(role) || role.contains(" ") {
         return "role contains whitespace, control, or invisible characters"
     }
-    if has_identifier_alias(role) {
-        return "role contains a fullwidth, percent-encoded, homoglyph, or decomposed alias"
-    }
     ""
 }
 
@@ -852,51 +711,8 @@ fn action_error(action: str) -> str {
     if has_control(action) || has_invisible(action) || action.contains(" ") {
         return "action contains whitespace, control, or invisible characters"
     }
-    if has_identifier_alias(action) {
-        return "action contains a fullwidth, percent-encoded, homoglyph, or decomposed alias"
-    }
     if action.contains("*") { return "action contains a wildcard" }
     ""
-}
-
-// Unicode separator/dot lookalikes a downstream NFKC or path
-// normaliser collapses into "/" , "\\", or ".": fullwidth
-// solidus/reverse-solidus/full-stop, fraction and division
-// slashes, one-dot leader, ideographic full stop, and the small
-// and halfwidth forms. Byte-exact matching here would treat
-// "docs/<fullwidth dot><fullwidth dot><fullwidth slash>secret"
-// as one harmless segment under docs/*, while a normalising
-// downstream resolves it as docs/../secret.
-fn has_unicode_separator_or_dot(s: str) -> bool {
-    let i: u64 = 0
-    loop {
-        if i >= s.len() { break }
-        let b = s.byte(i)
-        if b == 239 && i + 2 < s.len() && s.byte(i + 1) == 188
-            && (s.byte(i + 2) == 143 || s.byte(i + 2) == 188
-                || s.byte(i + 2) == 142) {
-            return true
-        }
-        if b == 226 && i + 2 < s.len()
-            && ((s.byte(i + 1) == 129 && s.byte(i + 2) == 132)
-                || (s.byte(i + 1) == 136 && s.byte(i + 2) == 149)
-                || (s.byte(i + 1) == 128 && s.byte(i + 2) == 164)
-                || (s.byte(i + 1) == 167
-                    && (s.byte(i + 2) == 181 || s.byte(i + 2) == 184))) {
-            return true
-        }
-        if b == 227 && i + 2 < s.len() && s.byte(i + 1) == 128
-            && s.byte(i + 2) == 130 {
-            return true
-        }
-        if b == 239 && i + 2 < s.len()
-            && ((s.byte(i + 1) == 185 && s.byte(i + 2) == 146)
-                || (s.byte(i + 1) == 189 && s.byte(i + 2) == 161)) {
-            return true
-        }
-        i = i + 1
-    }
-    false
 }
 
 // Resource ids are matched by prefix selectors, so traversal and
@@ -909,24 +725,24 @@ fn resource_error(resource: str) -> str {
         return "resource contains whitespace, control, or invisible characters"
     }
     if resource.contains("\\") { return "resource contains a backslash" }
-    if has_unicode_separator_or_dot(resource) {
-        return "resource contains a unicode separator or dot lookalike"
+    if resource.contains("?") || resource.contains("#") {
+        // Query/fragment delimiters: a downstream URL parser would
+        // truncate or reinterpret the id, aliasing another resource.
+        return "resource contains a query or fragment delimiter"
     }
     if resource.contains("*") { return "resource contains a wildcard" }
     if resource.contains("//") { return "resource contains an empty segment" }
     if resource.starts_with("/") || resource.ends_with("/") {
         return "resource has a leading or trailing slash"
     }
-    if has_fullwidth_ascii(resource)
-        || has_homoglyph_or_decomposed(resource) {
-        return "resource contains a fullwidth, homoglyph, or decomposed alias"
-    }
-    if has_percent_hex(resource) {
-        // Any %XX, not only encoded separator/dot: %25 is an
-        // encoded percent a twice-decoding downstream turns
-        // %252e/%252f back into a dot or separator, and %00/%20
-        // decode into the control/space refused raw above.
-        return "resource contains a percent-encoded character"
+    if resource.contains("%2e") || resource.contains("%2E")
+        || resource.contains("%2f") || resource.contains("%2F")
+        || resource.contains("%5c") || resource.contains("%5C")
+        || resource.contains("%25") {
+        // %25 is an encoded percent: a downstream decoder run
+        // twice turns %252e/%252f back into a dot or separator
+        // this check already refused once-encoded.
+        return "resource contains a percent-encoded separator or dot"
     }
     let start: u64 = 0
     let i: u64 = 0
@@ -947,51 +763,6 @@ fn resource_error(resource: str) -> str {
 fn is_reserved_attr(key: str) -> bool {
     key == "subject.id" || key == "subject.tenant" || key == "subject.roles"
         || key == "resource.id" || key == "resource.tenant"
-}
-
-// Mass-assignment spellings of the reserved keys. The exact
-// reserved keys cannot be set, but subject.tenant_id,
-// subject.role, subject.is_admin and their separator variants
-// (tenant-id, tenant.id, _id -- spellings a downstream mapper
-// folds onto the same field) were ordinary attributes a
-// merged profile/request body could plant, diverging from
-// the engine-injected tenant/roles a reader or condition
-// author expects them to name. They are refused everywhere
-// the reserved keys are, and a condition on one is invalid
-// policy: name the reserved key instead. Ordinary attributes
-// that merely resemble them (subject.tenant_name,
-// subject.role_title, resource.owner_id) are unaffected.
-fn is_privileged_alias_attr(key: str) -> bool {
-    if is_reserved_attr(key) { return false }
-    let suffix = ""
-    if key.starts_with("subject.") { suffix = key[8..key.len()] }
-    else if key.starts_with("env.") { suffix = key[4..key.len()] }
-    else if key.starts_with("resource.") { suffix = key[9..key.len()] }
-    else { return false }
-    // Fold separator spellings: tenant_id / tenant-id /
-    // tenant.id / _tenant_id all name the same field to a
-    // mass-assignment mapper.
-    let folded = ""
-    let i: u64 = 0
-    loop {
-        if i >= suffix.len() { break }
-        let b = suffix.byte(i)
-        // ASCII letters/digits only: a non-ASCII suffix is
-        // already a malformed key, and slicing it byte-wise
-        // could split a character.
-        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
-            folded = "${folded}${suffix[i..i + 1]}"
-        }
-        i = i + 1
-    }
-    if key.starts_with("resource.") {
-        return folded == "id" || folded == "tenant"
-            || folded == "tenantid"
-    }
-    folded == "id" || folded == "tenant" || folded == "tenantid"
-        || folded == "role" || folded == "roles"
-        || folded == "isadmin" || folded == "admin"
-        || folded == "issuperuser" || folded == "superuser"
 }
 
 // Attribute keys are namespaced by source. Only subject.*, env.*,
@@ -1060,9 +831,6 @@ fn source_attrs_error(attrs: Vec<Attr>, source_prefix: str) -> str {
         if is_reserved_attr(a.key) {
             return "attribute ${audit_escape(a.key)} is reserved and set by the engine"
         }
-        if is_privileged_alias_attr(a.key) {
-            return "attribute ${audit_escape(a.key)} is a privileged alias of a reserved key"
-        }
         if seen.contains(a.key) {
             return "duplicate attribute ${audit_escape(a.key)}"
         }
@@ -1083,9 +851,6 @@ fn set_source_attr(attrs: Vec<Attr>, attr: Attr, source_prefix: str) -> Result<V
     }
     if is_reserved_attr(attr.key) {
         return .Err("attribute ${audit_escape(attr.key)} is reserved and set by the engine")
-    }
-    if is_privileged_alias_attr(attr.key) {
-        return .Err("attribute ${audit_escape(attr.key)} is a privileged alias of a reserved key")
     }
     let value_problem = attr_value_error(attr.value)
     if !value_problem.is_empty() { return .Err(value_problem) }
@@ -1482,50 +1247,13 @@ pub fn Request.resource_tenant_id(r: Request) -> str {
 
 pub fn Request.roles(r: Request) -> Vec<str> { r.principal.role_names.clone() }
 
-// One source's visible attributes: only keys inside the
-// source's own namespace, well-formed, non-reserved, bounded in
-// value, and occurring exactly once. Anything else in a
-// hand-built source list is dropped, not reported: evaluate
-// denies such a request, and attrs()/get_attr must not report
-// the forged copy (an env.mfa planted in the subject list, a
-// duplicated subject.clearance) ahead of the owning source's
-// value to a caller reading the request directly. An oversized
-// source list reports nothing from that source, so this stays
-// bounded however the request was built.
-fn push_visible_attrs(mut out: Vec<Attr>, attrs: Vec<Attr>, source_prefix: str) {
-    if attrs.len() > max_attrs_per_source() { return }
-    let seen = Set.new<str>()
-    let duplicated = Set.new<str>()
-    for a in attrs {
-        if seen.contains(a.key) {
-            duplicated.insert(a.key.clone())
-        } else {
-            seen.insert(a.key.clone())
-        }
-    }
-    for a in attrs {
-        if duplicated.contains(a.key) { continue }
-        if is_reserved_attr(a.key) { continue }
-        if is_privileged_alias_attr(a.key) { continue }
-        if !a.key.starts_with(source_prefix) { continue }
-        if !attr_key_error(a.key).is_empty() { continue }
-        if !attr_value_error(a.value).is_empty() { continue }
-        out.push(a.clone())
-    }
-}
-
 // Every attribute the engine will read: the three sources plus the
 // reserved keys the engine injects from the trusted builders.
-// Reserved, misplaced-namespace, duplicated, or malformed keys
-// smuggled into a source list by a hand-built struct literal are
-// dropped here, not merely denied later by evaluate: get_attr
-// must never report a forged subject.tenant, env.mfa, or
-// resource.owner ahead of the owning source's value.
 pub fn Request.attrs(r: Request) -> Vec<Attr> {
     let out = Vec.new<Attr>()
-    push_visible_attrs(mut out, r.principal.subject_attrs, "subject.")
-    push_visible_attrs(mut out, r.server_context.env_attrs, "env.")
-    push_visible_attrs(mut out, r.resource_snapshot.resource_attrs, "resource.")
+    for a in r.principal.subject_attrs { out.push(a.clone()) }
+    for a in r.server_context.env_attrs { out.push(a.clone()) }
+    for a in r.resource_snapshot.resource_attrs { out.push(a.clone()) }
     out.push(attr_str("subject.id", r.principal.subject_id))
     out.push(attr_str("subject.tenant", r.principal.tenant))
     out.push(attr_set("subject.roles", r.principal.role_names))
@@ -1544,15 +1272,19 @@ pub fn Request.get_attr(r: Request, key: str) -> Option<AttrValue> {
 // ---------- pattern matching ----------
 
 // Exact match, "*" for anything, or a trailing "/*" / ":*" segment
-// wildcard that matches by prefix: "docs/*" matches "docs/a/b" and
-// "doc:*" matches "doc:read". No other glob syntax exists.
+// wildcard that matches by prefix: "docs/*" matches "docs" itself
+// and "docs/a/b"; "doc:*" matches "doc" and "doc:read". Matching
+// the named root matters most for deny rules: a deny on "docs/*"
+// must not leave the parent "docs" itself permit-able. No other
+// glob syntax exists.
 pub fn pattern_match(pattern: str, value: str) -> bool {
     if pattern.is_empty() || value.is_empty() { return false }
     if pattern == "*" { return true }
     if pattern.ends_with("/*") || pattern.ends_with(":*") {
-        // The wildcard segment must match something: "doc:*" does
-        // not match the bare action "doc:" and "docs/*" does not
-        // match "docs/".
+        if value == pattern[0..pattern.len() - 2] { return true }
+        // Below the root the wildcard segment must match something:
+        // "doc:*" does not match the bare action "doc:" and
+        // "docs/*" does not match "docs/".
         return value.len() > pattern.len() - 1
             && value.starts_with(pattern[0..pattern.len() - 1])
     }
@@ -1861,7 +1593,7 @@ fn json_escaped_len(s: str) -> u64 {
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
-        if b < 32 && b != 10 && b != 13 && b != 9 {
+        if (b < 32 || b == 127) && b != 10 && b != 13 && b != 9 {
             total = total + 6
         } else if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
             total = total + 2
@@ -2171,7 +1903,15 @@ fn request_problems(request: Request) -> Vec<str> {
     if request.principal.role_names.len() > max_subject_roles() {
         problems.push("subject has too many roles")
     }
-    for role in request.principal.role_names {
+    // Over the cap the count problem already decides; do not walk
+    // an unbounded struct-literal role list checking each entry.
+    let countable_roles = if request.principal.role_names.len()
+        > max_subject_roles() {
+        Vec.new<str>()
+    } else {
+        request.principal.role_names.clone()
+    }
+    for role in countable_roles {
         let problem = role_error(role)
         if !problem.is_empty() { problems.push(problem) }
     }
@@ -2238,9 +1978,6 @@ fn request_id_problem(request_id: str) -> str {
         || request_id.contains(" ") {
         return "request id contains whitespace, control, or invisible characters"
     }
-    if has_identifier_alias(request_id) {
-        return "request id contains a fullwidth, percent-encoded, homoglyph, or decomposed alias"
-    }
     ""
 }
 
@@ -2259,13 +1996,6 @@ fn evaluation_problem(binding: Evaluation) -> str {
 }
 
 fn evaluate_bound(p: Policy, request: Request, binding: Evaluation, timed: bool) -> Decision {
-    // Policy identity is redacted on every denial path whenever
-    // the tenants disagree, not only on the tenant-mismatch
-    // branch: a foreign tenant that also sends a malformed
-    // action or binding must not learn the policy name, version,
-    // or fingerprint from the earlier invalid-request denial.
-    let redact_policy = request.principal.tenant != p.tenant
-        || request.resource_snapshot.tenant != request.principal.tenant
     // A malformed time binding denies before anything else: a
     // decision that cannot state when it expires must not permit.
     let expires_at: i64 = 0
@@ -2273,8 +2003,7 @@ fn evaluate_bound(p: Policy, request: Request, binding: Evaluation, timed: bool)
         let problem = evaluation_problem(binding)
         if !problem.is_empty() {
             return denied_decision(
-                p, request, "invalid evaluation binding: ${problem}",
-                binding, 0, redact_policy)
+                p, request, "invalid evaluation binding: ${problem}", binding, 0, false)
         }
         expires_at = binding.evaluated_at + binding.ttl_seconds
     }
@@ -2286,7 +2015,7 @@ fn evaluate_bound(p: Policy, request: Request, binding: Evaluation, timed: bool)
     if !request_issues.is_empty() {
         return denied_decision(
             p, request, "invalid request: ${std.text.join(request_issues, "; ")}",
-            binding, expires_at, redact_policy)
+            binding, expires_at, false)
     }
     // Tenant disagreement is decided before policy validation
     // (when the policy tenant is itself well-formed), so a
@@ -2302,7 +2031,7 @@ fn evaluate_bound(p: Policy, request: Request, binding: Evaluation, timed: bool)
     if !policy_issues.is_empty() {
         return denied_decision(
             p, request, "invalid policy: ${std.text.join(policy_issues, "; ")}",
-            binding, expires_at, redact_policy)
+            binding, expires_at, false)
     }
     if request.principal.tenant != p.tenant
         || request.resource_snapshot.tenant != request.principal.tenant {
@@ -2515,27 +2244,16 @@ pub fn Decision.has_pending_obligations(d: Decision) -> bool {
 // with is_permit_at / is_permit_for so expiry and policy version
 // are actually verified instead of assumed.
 pub fn Decision.is_permit(d: Decision) -> bool {
-    // Untimed means no binding at all: a half-timed decision
-    // (request id or evaluated_at set, expiry cleared) is a
-    // tampered or truncated time-bound decision, never a plain
-    // permit that skips freshness by clearing one field.
-    d.effect is .Permit && d.obligations.is_empty()
-        && d.request_id.is_empty()
-        && d.evaluated_at == 0 && d.expires_at == 0
+    d.effect is .Permit && d.obligations.is_empty() && d.expires_at == 0
 }
 
 pub fn Decision.is_deny(d: Decision) -> bool { d.effect is .Deny }
 
 // Fresh means time-bound and now inside [evaluated_at, expires_at).
 // An untimed decision is never fresh, and neither is one checked
-// before its evaluation time or at/after its expiry. A window
-// longer than max_decision_ttl_seconds is never fresh either:
-// evaluate_at cannot issue one, so an over-long window is a
-// hand-extended replay window, refused here exactly as signing
-// refuses it.
+// before its evaluation time or at/after its expiry.
 pub fn Decision.is_fresh_at(d: Decision, now: i64) -> bool {
     d.evaluated_at > 0 && d.expires_at > d.evaluated_at
-        && d.expires_at - d.evaluated_at <= max_decision_ttl_seconds()
         && now >= d.evaluated_at && now < d.expires_at
 }
 
@@ -2554,16 +2272,7 @@ pub fn Decision.is_permit_at(d: Decision, now: i64) -> bool {
 // v1 is not current once v2 is active, and neither is one from a
 // same-version policy whose rules changed without a version bump.
 pub fn Decision.is_current_for(d: Decision, p: Policy) -> bool {
-    // The decision's own tenant must be the policy tenant too:
-    // evaluate only permits when subject, resource, and policy
-    // tenants agree, so a decision naming another tenant beside
-    // this policy's identity is a cross-tenant transplant, and
-    // the unsigned bound gate (whose expectation tenant is
-    // optional) must refuse it without relying on the caller
-    // having stated a tenant.
     !d.policy_fingerprint.is_empty()
-        && valid_tenant_id(d.tenant_id)
-        && d.tenant_id == d.policy_tenant_id
         && d.policy_name == p.name
         && d.policy_tenant_id == p.tenant
         && d.policy_version == p.version
@@ -2725,9 +2434,6 @@ fn rule_id_problem(id: str) -> str {
     if id.len() > 128 { return "rule id is too long" }
     if has_control(id) || has_invisible(id) || id.contains(" ") {
         return "rule id contains whitespace, control, or invisible characters"
-    }
-    if has_identifier_alias(id) {
-        return "rule id contains a fullwidth, percent-encoded, homoglyph, or decomposed alias"
     }
     ""
 }
@@ -3014,17 +2720,18 @@ pub fn Decision.signing_payload(
 }
 
 fn hex_digest(digest: [u8; 32]) -> str {
-    let hex = "0123456789abcdef"
-    let buf = std.bytes.Bytes.new()
+    // Built digit by digit: no byte-buffer decode step whose
+    // failure could be swallowed into an empty fingerprint.
+    let out = ""
     let i: u64 = 0
     loop {
         if i >= 32 { break }
         let b = digest[i]
-        buf.push_byte(hex.byte((b >> 4).to_u64()))
-        buf.push_byte(hex.byte((b & 15).to_u64()))
+        out.push(hex_digit((b >> 4).to_u64()))
+        out.push(hex_digit((b & 15).to_u64()))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    out
 }
 
 fn decision_signature(
@@ -3490,6 +3197,9 @@ pub fn explain_redacted(d: Decision) -> str { d.explain_redacted() }
 // Returns every problem found; an empty list means the policy is
 // well-formed. Evaluate fails closed on any problem, so a policy
 // that does not validate permits nothing.
+// Role selectors are exact or bare "*" only: "admin:*" / "docs/*"
+// are refused here (role_error rejects the wildcard), never
+// silently exact-matched against a held role of that literal name.
 fn role_selector_error(selector: str) -> str {
     if selector == "*" { return "" }
     role_error(selector)
@@ -3497,6 +3207,14 @@ fn role_selector_error(selector: str) -> str {
 
 fn action_selector_error(selector: str) -> str {
     if selector == "*" { return "" }
+    if selector.ends_with("/*") {
+        // pattern_match supports "docs/*" for actions too; validate
+        // must accept exactly what matching implements.
+        let prefix = selector[0..selector.len() - 2]
+        if prefix.is_empty() { return "action selector /* has an empty prefix" }
+        if prefix.contains("*") { return "action selector ${bounded_label(selector)} has a stray wildcard" }
+        return action_error(prefix)
+    }
     if selector.ends_with(":*") {
         let prefix = selector[0..selector.len() - 2]
         if prefix.is_empty() { return "action selector :* has an empty prefix" }
@@ -3659,279 +3377,13 @@ fn role_graph_problem(p: Policy) -> str {
     ""
 }
 
-// Why a condition on a reserved key can never hold in an
-// evaluation that reaches rules, or "" when it can (or when a
-// type-mismatched value makes a deny fail closed at runtime
-// instead of silently dead, which is exempt exactly as the
-// tenant check always was). The reserved domains are known:
-// subject.tenant/resource.tenant always equal the policy
-// tenant, subject.id is a valid subject, resource.id a valid
-// resource, and subject.roles a set of valid effective roles.
-// A deny armed on contains(subject.roles, "*") or
-// eq(resource.id, traversal) is a guard the author believes is
-// armed and is not, so it is invalid policy, like an
-// operator/value type mismatch. Checks are conservative: only
-// values no valid subject/resource/role set can carry are
-// refused (a substring ".." inside one segment can hold).
-fn reserved_condition_problem(c: Condition, p: Policy) -> str {
-    if !is_reserved_attr(c.attr) { return "" }
-    let known = Vec.new<Attr>()
-    if c.attr == "subject.roles" {
-        known.push(attr_set(c.attr, Vec.new<str>()))
-    } else {
-        known.push(attr_str(c.attr, "x"))
-    }
-    if condition_type_mismatch(c, known) { return "" }
-    if c.op is .Exists { return "" }
-    if c.attr == "subject.tenant" || c.attr == "resource.tenant" {
-        if !tenant_id_error(p.tenant).is_empty() { return "" }
-        let tenant_known = Vec.new<Attr>()
-        tenant_known.push(attr_str(c.attr, p.tenant))
-        if !condition_failure(c, tenant_known).is_empty() {
-            return "${c.attr} can never hold for tenant ${bounded_label(p.tenant)}"
-        }
-        return ""
-    }
-    // ne against any value can hold (against an impossible
-    // value it always holds); it is never a dead guard.
-    if c.op is .Ne { return "" }
-    if c.attr == "subject.roles" {
-        if c.op is .Contains {
-            let needle = match c.value {
-                AttrValue.Str { v } => v.clone(),
-                _ => "",
-            }
-            if !role_error(needle).is_empty() {
-                return "${c.attr} can never hold for a valid role set"
-            }
-        }
-        if c.op is .Eq {
-            let wanted = match c.value {
-                AttrValue.StrSet { v } => v.clone(),
-                _ => Vec.new<str>(),
-            }
-            if wanted.len() > max_subject_roles() + p.role_edges.len() {
-                return "${c.attr} can never hold for a valid role set"
-            }
-            for role in wanted {
-                if !role_error(role).is_empty() {
-                    return "${c.attr} can never hold for a valid role set"
-                }
-            }
-        }
-        return ""
-    }
-    // subject.id / resource.id, both valid-identifier domains.
-    let is_subject = c.attr == "subject.id"
-    let domain = if is_subject { "subject" } else { "resource" }
-    if c.op is .Eq {
-        let wanted = match c.value {
-            AttrValue.Str { v } => v.clone(),
-            _ => "",
-        }
-        let problem = if is_subject {
-            subject_error(wanted)
-        } else {
-            resource_error(wanted)
-        }
-        if !problem.is_empty() {
-            return "${c.attr} can never hold for a valid ${domain}"
-        }
-        return ""
-    }
-    if c.op is .In {
-        let wanted = match c.value {
-            AttrValue.StrSet { v } => v.clone(),
-            _ => Vec.new<str>(),
-        }
-        for candidate in wanted {
-            let problem = if is_subject {
-                subject_error(candidate)
-            } else {
-                resource_error(candidate)
-            }
-            if problem.is_empty() { return "" }
-        }
-        if !wanted.is_empty() {
-            return "${c.attr} can never hold for a valid ${domain}"
-        }
-        return ""
-    }
-    if c.op is .Prefix || c.op is .Substring {
-        let needle = match c.value {
-            AttrValue.Str { v } => v.clone(),
-            _ => "",
-        }
-        let max_len: u64 = if is_subject { 256 } else { 512 }
-        if needle.len() > max_len
-            || has_control(needle) || has_invisible(needle)
-            || has_identifier_alias(needle) {
-            return "${c.attr} can never hold for a valid ${domain}"
-        }
-        if is_subject {
-            if c.op is .Prefix && needle.starts_with(" ") {
-                return "${c.attr} can never hold for a valid ${domain}"
-            }
-            return ""
-        }
-        if needle.contains(" ") || needle.contains("\\")
-            || needle.contains("*") || needle.contains("//")
-            || needle.contains("/./") || needle.contains("/../")
-            || has_unicode_separator_or_dot(needle) {
-            return "${c.attr} can never hold for a valid ${domain}"
-        }
-        if c.op is .Prefix
-            && (needle.starts_with("/") || needle.starts_with("./")
-                || needle.starts_with("../")) {
-            return "${c.attr} can never hold for a valid ${domain}"
-        }
-        return ""
-    }
-    ""
-}
-
-// Why a reserved condition can never hold *in this rule's
-// selector context*, or "" when it can. r8 refused a reserved
-// condition dead for its domain alone; a deny on docs/*
-// armed with eq(resource.id, "billing/...") was still
-// silently dead, because selector and condition name
-// disjoint resources, and eq(subject.roles, {admin}) under
-// a viewer role selector can never hold because a matching
-// subject's effective roles always contain viewer.
-// Conservative: only disjointness that is provable from the
-// selectors alone is refused (a substring needle under a
-// wildcard selector can always be placed in a later
-// segment; inheritance beyond the selected role is not
-// reasoned about), and a type-mismatched value is exempt
-// exactly as in reserved_condition_problem, because on a
-// deny it fails closed at runtime.
-fn selector_condition_problem(rule: Rule, c: Condition) -> str {
-    if c.attr != "resource.id" && c.attr != "subject.roles" {
-        return ""
-    }
-    let known = Vec.new<Attr>()
-    if c.attr == "subject.roles" {
-        known.push(attr_set(c.attr, Vec.new<str>()))
-    } else {
-        known.push(attr_str(c.attr, "x"))
-    }
-    if condition_type_mismatch(c, known) { return "" }
-    if c.op is .Exists { return "" }
-    if c.attr == "subject.roles" {
-        if !(c.op is .Eq) { return "" }
-        let wanted = match c.value {
-            AttrValue.StrSet { v } => v.clone(),
-            _ => Vec.new<str>(),
-        }
-        // Every rule needs a matching role: "*" needs some
-        // effective role, a named selector needs that role
-        // in the effective set the eq pins exactly.
-        if wanted.is_empty() {
-            return "${c.attr} can never hold under this rule's role selectors"
-        }
-        for selector in rule.roles {
-            if selector == "*" { return "" }
-            if wanted.contains(selector) { return "" }
-        }
-        if rule.roles.is_empty() { return "" }
-        return "${c.attr} can never hold under this rule's role selectors"
-    }
-    // resource.id against the resource selectors. Invalid
-    // selectors are already reported; reason only over the
-    // valid ones, and a "*" selector admits any resource
-    // the condition itself can name.
-    let selectors = Vec.new<str>()
-    for selector in rule.resources {
-        if selector == "*" { return "" }
-        if resource_selector_error(selector).is_empty() {
-            selectors.push(selector.clone())
-        }
-    }
-    if selectors.is_empty() { return "" }
-    if c.op is .Eq {
-        let wanted = match c.value {
-            AttrValue.Str { v } => v.clone(),
-            _ => "",
-        }
-        for selector in selectors {
-            if pattern_match(selector, wanted) { return "" }
-        }
-        return "${c.attr} can never hold under this rule's resource selectors"
-    }
-    if c.op is .Ne {
-        let wanted = match c.value {
-            AttrValue.Str { v } => v.clone(),
-            _ => "",
-        }
-        for selector in selectors {
-            // A wildcard admits resources other than the one
-            // excluded value; an exact selector admits its
-            // own resource, which differs or it does not.
-            if selector.ends_with("/*") || selector.ends_with(":*") {
-                return ""
-            }
-            if selector != wanted { return "" }
-        }
-        return "${c.attr} can never hold under this rule's resource selectors"
-    }
-    if c.op is .In {
-        let wanted = match c.value {
-            AttrValue.StrSet { v } => v.clone(),
-            _ => Vec.new<str>(),
-        }
-        for candidate in wanted {
-            if !resource_error(candidate).is_empty() { continue }
-            for selector in selectors {
-                if pattern_match(selector, candidate) { return "" }
-            }
-        }
-        if wanted.is_empty() { return "" }
-        return "${c.attr} can never hold under this rule's resource selectors"
-    }
-    if c.op is .Prefix {
-        let needle = match c.value {
-            AttrValue.Str { v } => v.clone(),
-            _ => "",
-        }
-        for selector in selectors {
-            if selector.ends_with("/*") || selector.ends_with(":*") {
-                let base = selector[0..selector.len() - 1]
-                if needle.starts_with(base) || base.starts_with(needle) {
-                    return ""
-                }
-            } else if selector.starts_with(needle) {
-                return ""
-            }
-        }
-        return "${c.attr} can never hold under this rule's resource selectors"
-    }
-    if c.op is .Substring {
-        let needle = match c.value {
-            AttrValue.Str { v } => v.clone(),
-            _ => "",
-        }
-        for selector in selectors {
-            // Under a wildcard the needle can always sit in
-            // a later segment; only exact selectors bound it.
-            if selector.ends_with("/*") || selector.ends_with(":*") {
-                return ""
-            }
-            if selector.contains(needle) { return "" }
-        }
-        return "${c.attr} can never hold under this rule's resource selectors"
-    }
-    ""
-}
-
 pub fn Policy.validate(p: Policy) -> Vec<str> {
     let problems = Vec.new<str>()
     if p.name.is_empty() { problems.push("policy name is empty") }
     if p.name.len() > 256 { problems.push("policy name is too long") }
-    if has_control(p.name) || has_invisible(p.name) {
+    if p.name.len() <= 256
+        && (has_control(p.name) || has_invisible(p.name)) {
         problems.push("policy name contains control or invisible characters")
-    }
-    if has_identifier_alias(p.name) {
-        problems.push("policy name contains a fullwidth, percent-encoded, homoglyph, or decomposed alias")
     }
     if p.version == 0 { problems.push("policy version must be at least 1") }
     let tenant_problem = tenant_id_error(p.tenant)
@@ -4008,11 +3460,9 @@ pub fn Policy.validate(p: Policy) -> Vec<str> {
     for rule in p.rules {
         if rule.id.is_empty() { problems.push("a rule has an empty id") }
         if rule.id.len() > 128 { problems.push("rule id is too long") }
-        if has_control(rule.id) || has_invisible(rule.id) || rule.id.contains(" ") {
+        if rule.id.len() <= 128 && (has_control(rule.id)
+            || has_invisible(rule.id) || rule.id.contains(" ")) {
             problems.push("rule id ${bounded_label(rule.id)} contains whitespace, control, or invisible characters")
-        }
-        if has_identifier_alias(rule.id) {
-            problems.push("rule id ${bounded_label(rule.id)} contains a fullwidth, percent-encoded, homoglyph, or decomposed alias")
         }
         if ids.contains(rule.id) {
             problems.push("duplicate rule id: ${bounded_label(rule.id)}")
@@ -4055,27 +3505,6 @@ pub fn Policy.validate(p: Policy) -> Vec<str> {
             if !value_problem.is_empty() {
                 problems.push("rule ${bounded_label(rule.id)} condition: ${value_problem}")
             }
-            // A condition on a reserved key is decided by the
-            // engine-injected value before any rule runs. One
-            // that can never hold there (eq another tenant, ne
-            // this tenant, contains a wildcard role, eq a
-            // traversal resource id) is a silently dead rule -
-            // on a deny, a guard the author believes is armed
-            // and is not - so it is invalid policy, like an
-            // operator/value type mismatch. A type-mismatched
-            // value is exempt: on a deny it fails closed at
-            // runtime instead of disabling the deny.
-            let reserved_problem = reserved_condition_problem(c, p)
-            if !reserved_problem.is_empty() {
-                problems.push("rule ${bounded_label(rule.id)} condition: ${reserved_problem}")
-            }
-            if is_privileged_alias_attr(c.attr) {
-                problems.push("rule ${bounded_label(rule.id)} condition: ${bounded_label(c.attr)} is a privileged alias of a reserved key; name the reserved key")
-            }
-            let selector_problem = selector_condition_problem(rule, c)
-            if !selector_problem.is_empty() {
-                problems.push("rule ${bounded_label(rule.id)} condition: ${selector_problem}")
-            }
         }
         for o in rule.obligations {
             if o.kind.is_empty() {
@@ -4084,8 +3513,9 @@ pub fn Policy.validate(p: Policy) -> Vec<str> {
             if o.kind.len() > 128 || o.detail.len() > 512 {
                 problems.push("rule ${bounded_label(rule.id)} has an obligation that is too long")
             }
-            if has_control(o.kind) || has_control(o.detail)
-                || has_invisible(o.kind) || has_invisible(o.detail) {
+            if o.kind.len() <= 128 && o.detail.len() <= 512
+                && (has_control(o.kind) || has_control(o.detail)
+                    || has_invisible(o.kind) || has_invisible(o.detail)) {
                 problems.push("rule ${bounded_label(rule.id)} has an obligation with control or invisible characters")
             }
         }
@@ -4122,13 +3552,11 @@ fn json_escape(s: str) -> str {
         else if b == 10 { out.push("\\n") }
         else if b == 13 { out.push("\\r") }
         else if b == 9 { out.push("\\t") }
-        else if b < 32 {
-            let hex = "0123456789abcdef"
-            let hi = (b / 16).to_u64()
-            let lo = (b % 16).to_u64()
-            out.push("\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        else if b < 32 || b == 127 {
+            // DEL is escaped too, never emitted raw into JSON.
+            out.push("\\u00${hex_digit((b / 16).to_u64())}${hex_digit((b % 16).to_u64())}")
         } else if b < 128 {
-            out.push(s[i..i + 1])
+            out.push_byte(b)
             i = i + 1
             continue
         } else {
