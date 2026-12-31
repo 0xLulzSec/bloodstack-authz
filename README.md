@@ -82,10 +82,29 @@ deny condition on an inherited role fires for inheritors too.
 
 **Tenants.** Every policy, authenticated subject, resource
 snapshot, and decision carries a tenant id (`[a-z0-9._-]`,
-starting alphanumeric, no dot segments). `evaluate` denies before
+starting and ending alphanumeric, no dot segments — a trailing
+dot/dash/underscore is what a downstream lookup normalises away,
+aliasing one tenant onto another). `evaluate` denies before
 any rule runs when the subject, resource, and policy tenants do not
 all agree, and that denial carries no trace and no effective roles,
-so one tenant learns nothing about another's policy. A role name
+so one tenant learns nothing about another's policy; the policy
+name, version, and fingerprint are likewise redacted on every
+denial path when the tenants disagree, including a foreign
+request that is also malformed. A condition on any reserved key
+that can never hold for its known domain — `subject.tenant`/
+`resource.tenant` against another tenant, `subject.roles`
+containing a wildcard or otherwise invalid role, `subject.id`/
+`resource.id` equal to a value no valid subject/resource can
+carry (for example a traversal resource id) — is invalid
+policy, not a silently dead guard. The same holds in selector
+context: a deny on `docs/*` armed with
+`eq(resource.id, "billing/...")`, an exact-selector rule whose
+`ne`/`substring`/`prefix` condition excludes the one resource
+it admits, or `eq(subject.roles, {admin})` under a `viewer`
+role selector (a matching subject's effective roles always
+contain `viewer`) can never be applicable and is refused;
+conditions that can hold there, and type-mismatched values
+that fail closed at runtime, stay valid. A role name
 such as `admin` in one tenant therefore means nothing in another,
 even if policies are accidentally merged or a foreign resource
 record is handed in. Decisions record both `tenant_id` and
@@ -102,17 +121,47 @@ each builder rejects keys outside its namespace:
   network zone), built by server code, never from request input.
 - `ResourceSnapshot` — a resource as loaded from the store: owning
   tenant, id, and `resource.*` attributes. Resource ids with
-  traversal (`docs/../other`), empty segments, backslashes, or
-  percent-encoded separators — including double-encoded forms
-  (`%252e`, `%252f`) a twice-decoding downstream would collapse —
-  are refused.
+  traversal (`docs/../other`), empty segments, backslashes,
+  percent-encoded bytes (any `%XX`: separator/dot forms,
+  double-encoded `%252e`/`%252f` a twice-decoding downstream
+  would collapse, and `%00`/`%20` decoding into the control/space
+  refused raw), unicode separator/dot lookalikes (fullwidth
+  `／`/`．`, fraction slash, one-dot leader), or fullwidth
+  compatibility spellings of the identifier itself are refused;
+  subject, role, action, and request ids likewise refuse
+  fullwidth forms and percent-encoding, which a normalising
+  downstream would fold onto the ASCII identifier a deny
+  selector names. Cyrillic/Greek letters that render as a
+  Latin letter (a Cyrillic-a `admin`, a Greek-omicron `docs`)
+  and decomposed spellings (NFD combining marks, Hangul jamo,
+  variation selectors, Ohm/Angstrom/Kelvin signs) are refused
+  the same way, in policy names and rule ids too; ordinary
+  non-ASCII text (precomposed accents, CJK, non-lookalike
+  Cyrillic/Greek) and a bare percent sign still load. This is
+  a named confusable set, not a whole-script ban or a full
+  UTS #39 skeleton.
 
 Untrusted input has no builder that can write `subject.*`, `env.*`,
 or `resource.*`, so merging user JSON into a request cannot forge
 `env.mfa` or `resource.owner`. The reserved keys `subject.id`,
 `subject.tenant`, `subject.roles`, `resource.id`, and
 `resource.tenant` are injected by the engine from the trusted
-builders and cannot be set. Builder and decision fields are
+builders and cannot be set, and neither can their
+mass-assignment spellings (`subject.tenant_id`,
+`subject.role`, `subject.is_admin`, `resource.tenant_id`,
+`env.role`, and separator variants such as `tenant-id` or
+`tenant.id` a downstream mapper folds onto the same field);
+a condition on such an alias is invalid policy — name the
+reserved key. Ordinary attributes that merely resemble them
+(`subject.tenant_name`, `subject.role_title`,
+`resource.owner_id`) still load. A reserved, privileged-alias,
+misplaced-namespace, duplicated (including a duplicate in the
+owning source, which no misplaced copy in another source can
+rescue), or malformed key smuggled into a hand-built source
+list is dropped by `Request.attrs()`/`get_attr` rather than
+reported ahead of the owning source's value (an `env.mfa`
+planted in the subject list never outranks the server
+context). Builder and decision fields are
 private with read-only accessors (`decision.effect()`,
 `decision.obligations()`, `decision.expires_at()`, ...), and
 `evaluate` re-validates everything — empty subject/tenant, duplicate
@@ -169,9 +218,12 @@ unix seconds, the engine reads no clock). A time-bound decision is
 actionable only through `decision.is_permit_at(now)` (permit effect,
 obligations discharged, `evaluated_at <= now < expires_at`) or
 `decision.is_permit_for(policy, now)` (additionally: issued by
-exactly the currently active policy) — plain `is_permit()` refuses
-time-bound decisions so expiry and version cannot be skipped by
-checking the wrong predicate. A malformed binding (empty request
+exactly the currently active policy, and the decision's own
+tenant equal to that policy's tenant) — plain `is_permit()` refuses
+time-bound and half-timed decisions (a cleared expiry never turns
+a bound permit into a plain one) so expiry and version cannot be
+skipped by checking the wrong predicate, and a validity window
+longer than the ttl cap is never fresh. A malformed binding (empty request
 id, non-positive timestamp or ttl, ttl over the cap) denies.
 Plain `evaluate` remains for pure/replay use: it records version
 and fingerprint but no timestamp, and such a decision is never
@@ -331,6 +383,24 @@ Package {
     ]
 }
 ```
+
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-authz` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-authz"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-authz/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 
 The engine needs no capabilities of its own: no filesystem, network,
 clock, or randomness.
@@ -599,7 +669,7 @@ the caps raised deliberately in code, never bypassed at runtime.
 ## Development
 
 ```bash
-blood test --release   # 116 tests: unit, negative tenant/provenance/obligation/expiry/escape/cap, differential hardening (role depth/cycles, discharge forgery, fingerprint canonicalisation, clock rollback, JSON duplicates/depth/surrogates, deny-overrides bypass, expectation tenant binding, trace PII redaction, numeric overflow/NaN-like forms, duplicate role parents, signed-permit single-use spent store, inherit_many, duplicate-claim time floor, near-placeholder signing keys, separator-bearing role edges), and property tests over generated policies
+blood test --release   # 126 tests: unit, negative tenant/provenance/obligation/expiry/escape/cap, differential hardening (role depth/cycles, discharge forgery, fingerprint canonicalisation, clock rollback, JSON duplicates/depth/surrogates, deny-overrides bypass, expectation tenant binding, trace PII redaction, numeric overflow/NaN-like forms, duplicate role parents, signed-permit single-use spent store, inherit_many, duplicate-claim time floor, near-placeholder signing keys, separator-bearing role edges, misplaced-attr provenance, dead reserved conditions, fullwidth/percent identifier aliasing), and property tests over generated policies
 cd examples && blood run    # the example in main.blood, with explanations printed
 ```
 

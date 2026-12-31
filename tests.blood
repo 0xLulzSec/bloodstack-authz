@@ -3667,3 +3667,710 @@ test "audit: exists false type mismatch utf8 slicing" {
     assert !encoded.is_empty()
     assert parse_policy_json(encoded) is .Ok(_)
 }
+
+// ---------- r7 follow-up: tenant/provenance/replay differential ----------
+
+test "r7 tenant: foreign invalid request or binding leaks no policy identity" {
+    // Redaction must cover every denial path, not only the
+    // tenant-mismatch branch: a foreign tenant that also sends
+    // a malformed action or binding previously received the
+    // policy name, version, and fingerprint.
+    let p = Policy.new_with_version("secret-policy-name", "tenant-a", 7)
+    p.add_rule(probe_rule("r1", Effect.Permit))
+    let bad_action = make_request(
+        "mallory", "tenant-b", "viewer", "doc:*", "docs/spec")
+    let d = p.evaluate(bad_action)
+    assert d.is_deny()
+    assert d.policy_name.is_empty()
+    assert d.policy_version == 0
+    assert d.policy_fingerprint.is_empty()
+    assert !d.explain().contains("secret-policy-name")
+    assert !d.explain_redacted().contains(p.fingerprint())
+    let foreign = make_request(
+        "mallory", "tenant-b", "viewer", "doc:read", "docs/spec")
+    let bound = p.evaluate_at(foreign, Evaluation.new("", 1000, 600))
+    assert bound.is_deny()
+    assert bound.policy_name.is_empty()
+    assert bound.policy_version == 0
+    assert bound.policy_fingerprint.is_empty()
+    // A foreign resource under an own-tenant subject is the
+    // same disagreement and redacts the same way.
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    let snapshot = must_resource(
+        ResourceSnapshot.new("tenant-b", "docs/spec"))
+    let crossed = p.evaluate(Request.new(
+        principal, "doc:*", snapshot, ServerContext.new()))
+    assert crossed.is_deny()
+    assert crossed.policy_name.is_empty()
+    assert crossed.policy_fingerprint.is_empty()
+    // Same-tenant invalid requests keep the identity for audit.
+    let own = make_request("ana", "tenant-a", "viewer", "doc:*", "docs/spec")
+    let own_denied = p.evaluate(own)
+    assert own_denied.is_deny()
+    assert own_denied.policy_name == "secret-policy-name"
+    assert own_denied.policy_version == 7
+    assert own_denied.policy_fingerprint == p.fingerprint()
+}
+
+test "r7 tenant: cross-tenant decision is not current, for, or bound" {
+    // The unsigned bound gate's expectation tenant is optional,
+    // so is_current_for itself must refuse a decision whose own
+    // tenant differs from the policy tenant it names.
+    let p = signing_policy()
+    let d = discharged_permit(p)
+    assert d.is_current_for(p)
+    d.tenant_id = "tenant-b"
+    assert !d.is_current_for(p)
+    assert !d.is_permit_for(p, 1200)
+    let expect = DecisionExpectation.new(
+        "req-42", "ana", "doc:read", "docs/spec", 1200)
+    assert !d.is_permit_bound(p, expect)
+    let malformed = discharged_permit(p)
+    malformed.tenant_id = "tenant-a."
+    malformed.policy_tenant_id = "tenant-a."
+    assert !malformed.is_current_for(p)
+}
+
+test "r7 replay: half-timed and over-ttl decisions are never actionable" {
+    let p = signing_policy()
+    // Clearing expiry on a time-bound permit must not turn it
+    // into a plain untimed permit.
+    let cleared = discharged_permit(p)
+    cleared.expires_at = 0
+    assert !cleared.is_permit()
+    let half = discharged_permit(p)
+    half.evaluated_at = 0
+    half.expires_at = 0
+    assert !half.is_permit()
+    // A window past the ttl cap is a hand-extended replay
+    // window: never fresh, exactly as signing refuses it.
+    let stretched = discharged_permit(p)
+    stretched.expires_at = stretched.evaluated_at
+        + max_decision_ttl_seconds() + 1
+    assert !stretched.is_fresh_at(1200)
+    assert !stretched.is_permit_at(1200)
+    assert !stretched.is_permit_for(p, 1200)
+    // The exact cap is still fresh inside the window.
+    let at_cap = discharged_permit(p)
+    at_cap.expires_at = at_cap.evaluated_at + max_decision_ttl_seconds()
+    assert at_cap.is_fresh_at(1200)
+    assert at_cap.is_permit_for(p, 1200)
+}
+
+test "r7 tenant: trailing punctuation in tenant id refused" {
+    assert !valid_tenant_id("tenant-a.")
+    assert !valid_tenant_id("tenant-a-")
+    assert !valid_tenant_id("tenant-a_")
+    assert valid_tenant_id("tenant-a")
+    assert valid_tenant_id("tenant.a-b_c9")
+    assert AuthenticatedSubject.new(
+        "ana", "tenant-a.", one_role("viewer")) is .Err(_)
+    assert ResourceSnapshot.new("tenant-a.", "docs/spec") is .Err(_)
+    let p = Policy.new("docs", "tenant-a.")
+    assert !p.validate().is_empty()
+    let store = must_store(2)
+    assert !store.claim("tenant-a.", "req-1", 1600, 1200)
+}
+
+test "r7 tenant: unicode separator or dot lookalike in resource refused" {
+    // A normalising downstream collapses these into / or .,
+    // turning one harmless segment under docs/* into traversal.
+    assert ResourceSnapshot.new(
+        "tenant-a", "docs/\u{ff0e}\u{ff0e}\u{ff0f}secret") is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-a", "docs\u{ff0f}spec") is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-a", "docs\u{2044}spec") is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-a", "docs\u{ff3c}spec") is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-a", "docs/\u{2024}\u{2024}/secret") is .Err(_)
+    // Ordinary non-ASCII resource ids still load.
+    assert ResourceSnapshot.new(
+        "tenant-a", "docs/\u{653f}\u{7b56}") is .Ok(_)
+    // Selectors carrying a lookalike are invalid policy too.
+    let p = Policy.new("docs", "tenant-a")
+    let r = Rule.permit("r1")
+    r.add_role("viewer")
+    r.add_action("doc:read")
+    r.add_resource("docs\u{ff0f}*")
+    p.add_rule(r)
+    assert !p.validate().is_empty()
+}
+
+test "r7 provenance: reserved attr cannot be forged ahead of the engine" {
+    // Hand-built source lists carrying reserved keys are denied
+    // by evaluate; get_attr/attrs must not report the forged
+    // value either.
+    let principal = AuthenticatedSubject {
+        subject_id: "ana", tenant: "tenant-a",
+        role_names: one_role("viewer"),
+        subject_attrs: Vec.new<Attr>() }
+    principal.subject_attrs.push(attr_str("subject.tenant", "tenant-b"))
+    principal.subject_attrs.push(attr_str("subject.id", "mallory"))
+    let snapshot = must_resource(
+        ResourceSnapshot.new("tenant-a", "docs/spec"))
+    snapshot.resource_attrs.push(attr_str("resource.tenant", "tenant-b"))
+    let req = Request.new(
+        principal, "doc:read", snapshot, ServerContext.new())
+    assert value_text(req.get_attr("subject.tenant")
+        ?? AttrValue.Bool { v: false }) == "tenant-a"
+    assert value_text(req.get_attr("subject.id")
+        ?? AttrValue.Bool { v: false }) == "ana"
+    assert value_text(req.get_attr("resource.tenant")
+        ?? AttrValue.Bool { v: false }) == "tenant-a"
+    let tenant_attrs: u64 = 0
+    for a in req.attrs() {
+        if a.key == "subject.tenant" { tenant_attrs = tenant_attrs + 1 }
+    }
+    assert tenant_attrs == 1
+}
+
+test "r7 tenant: dead reserved-tenant condition is invalid policy" {
+    // subject.tenant/resource.tenant always equal the policy
+    // tenant when rules run; a condition that can never hold
+    // there is a silently dead rule, worst on a deny.
+    let p = Policy.new("docs", "tenant-a")
+    p.add_rule(probe_rule("allow", Effect.Permit))
+    let deny = probe_rule("block-foreign", Effect.Deny)
+    deny.add_condition(cond_eq_str("subject.tenant", "tenant-b"))
+    p.add_rule(deny)
+    assert !p.validate().is_empty()
+    let q = Policy.new("docs", "tenant-a")
+    let deny2 = probe_rule("block-own", Effect.Deny)
+    deny2.add_condition(cond_ne_str("resource.tenant", "tenant-a"))
+    q.add_rule(deny2)
+    assert !q.validate().is_empty()
+    let in_set = Vec.new<str>()
+    in_set.push("tenant-b")
+    let r = Policy.new("docs", "tenant-a")
+    let deny3 = probe_rule("block-set", Effect.Deny)
+    deny3.add_condition(cond_in("subject.tenant", in_set))
+    r.add_rule(deny3)
+    assert !r.validate().is_empty()
+    // Conditions that can hold stay valid, and a type-mismatched
+    // deny value still fails closed at runtime rather than
+    // being refused here.
+    let ok = Policy.new("docs", "tenant-a")
+    let permit = probe_rule("allow", Effect.Permit)
+    permit.add_condition(cond_eq_str("subject.tenant", "tenant-a"))
+    permit.add_condition(cond_ne_str("resource.tenant", "tenant-b"))
+    ok.add_rule(permit)
+    assert ok.validate().is_empty()
+    let mismatched = Policy.new("docs", "tenant-a")
+    let deny4 = probe_rule("block-typed", Effect.Deny)
+    deny4.add_condition(cond_eq_int("subject.tenant", 5))
+    mismatched.add_rule(deny4)
+    assert mismatched.validate().is_empty()
+}
+
+// ---------- r8: authz differential (provenance/reserved/alias) ----------
+// Probe fragment r8authzdiff2130: fake tenant/subject/resource ids
+// unique to this lane, never real data.
+
+test "r8 provenance: misplaced duplicate malformed attrs not reported" {
+    // r7 dropped reserved keys smuggled into a hand-built source
+    // list. The same differential remained for every other
+    // provenance violation: evaluate denies a misplaced,
+    // duplicated, or malformed attribute, but attrs()/get_attr
+    // reported the forged copy ahead of the owning source, so a
+    // caller reading env.mfa/resource.owner/subject.dept from
+    // the request saw attacker-placed values.
+    let frag = "r8authzdiff2130"
+    let principal = AuthenticatedSubject {
+        subject_id: "ana-${frag}", tenant: "tenant-${frag}",
+        role_names: one_role("viewer"),
+        subject_attrs: Vec.new<Attr>() }
+    principal.subject_attrs.push(attr_bool("env.mfa", true))
+    principal.subject_attrs.push(attr_str("resource.owner", "mallory-${frag}"))
+    principal.subject_attrs.push(attr_str("subject.dept", "ops-${frag}"))
+    principal.subject_attrs.push(attr_str("subject.clearance", "high-${frag}"))
+    principal.subject_attrs.push(attr_str("subject.clearance", "low-${frag}"))
+    principal.subject_attrs.push(attr_str("subject..dept", "forged-${frag}"))
+    let context = ServerContext { env_attrs: Vec.new<Attr>() }
+    context.env_attrs.push(attr_bool("env.mfa", false))
+    context.env_attrs.push(attr_str("resource.owner", "forged-${frag}"))
+    context.env_attrs.push(attr_str("subject.dept", "forged-${frag}"))
+    let snapshot = ResourceSnapshot {
+        tenant: "tenant-${frag}", resource_id: "docs/spec-${frag}",
+        resource_attrs: Vec.new<Attr>() }
+    snapshot.resource_attrs.push(attr_str("resource.owner", "ana-${frag}"))
+    snapshot.resource_attrs.push(attr_str("subject.dept", "forged-${frag}"))
+    snapshot.resource_attrs.push(attr_bool("env.mfa", true))
+    let req = Request.new(principal, "doc:read", snapshot, context)
+    // Only the owning source's value is reported, exactly once.
+    assert value_text(req.get_attr("env.mfa")
+        ?? AttrValue.Str { v: "absent" }) == "false"
+    assert value_text(req.get_attr("resource.owner")
+        ?? AttrValue.Str { v: "absent" }) == "ana-${frag}"
+    assert value_text(req.get_attr("subject.dept")
+        ?? AttrValue.Str { v: "absent" }) == "ops-${frag}"
+    // A duplicated key is ambiguous: neither copy is reported.
+    assert req.get_attr("subject.clearance") is .None
+    assert req.get_attr("subject..dept") is .None
+    let mfa_attrs: u64 = 0
+    for a in req.attrs() {
+        if a.key == "env.mfa" { mfa_attrs = mfa_attrs + 1 }
+    }
+    assert mfa_attrs == 1
+    // Evaluate still denies the hand-built request outright.
+    let p = Policy.new("docs-${frag}", "tenant-${frag}")
+    p.add_rule(probe_rule("allow-${frag}", Effect.Permit))
+    assert p.evaluate(req).is_deny()
+}
+
+test "r8 tenant: dead reserved condition beyond tenant is invalid" {
+    // r7 made a never-holding condition on the reserved tenant
+    // keys invalid policy. The other reserved keys have equally
+    // known domains (valid subject/resource/role values), so a
+    // deny armed on contains(subject.roles, "*") or
+    // eq(resource.id, traversal) was still silently dead.
+    let frag = "r8authzdiff2130"
+    let dead = Vec.new<Condition>()
+    dead.push(cond_contains("subject.roles", "*"))
+    dead.push(cond_contains("subject.roles", "bad role"))
+    dead.push(cond_eq_str("resource.id", "docs/../secret-${frag}"))
+    dead.push(cond_eq_str("subject.id", " ana-${frag}"))
+    dead.push(cond_eq_str("subject.id", ""))
+    let in_dead = Vec.new<str>()
+    in_dead.push("mallory%20${frag}")
+    in_dead.push(" ana-${frag}")
+    dead.push(cond_in("subject.id", in_dead))
+    dead.push(cond_prefix("resource.id", "/docs"))
+    dead.push(cond_substring("resource.id", "//"))
+    let role_set_dead = Vec.new<str>()
+    role_set_dead.push("viewer")
+    role_set_dead.push("*")
+    dead.push(Condition.new(
+        "subject.roles", Op.Eq, AttrValue.StrSet { v: role_set_dead }))
+    for c in dead {
+        let p = Policy.new("docs-${frag}", "tenant-${frag}")
+        p.add_rule(probe_rule("allow-${frag}", Effect.Permit))
+        let deny = probe_rule("block-${frag}", Effect.Deny)
+        deny.add_condition(c.clone())
+        p.add_rule(deny)
+        assert !p.validate().is_empty()
+        let req = make_request(
+            "ana-${frag}", "tenant-${frag}", "viewer",
+            "doc:read", "docs/spec-${frag}")
+        assert p.evaluate(req).is_deny()
+    }
+    // Conditions that can hold stay valid, including a substring
+    // that merely looks like traversal inside one segment.
+    let ok = Policy.new("docs-${frag}", "tenant-${frag}")
+    let permit = probe_rule("allow-${frag}", Effect.Permit)
+    permit.add_condition(cond_contains("subject.roles", "viewer"))
+    permit.add_condition(cond_eq_str("resource.id", "docs/spec-${frag}"))
+    permit.add_condition(cond_eq_str("subject.id", "ana-${frag}"))
+    permit.add_condition(cond_prefix("resource.id", "docs/"))
+    permit.add_condition(cond_substring("resource.id", ".."))
+    let in_ok = Vec.new<str>()
+    in_ok.push("mallory-${frag}")
+    in_ok.push("ana-${frag}")
+    permit.add_condition(cond_in("subject.id", in_ok))
+    ok.add_rule(permit)
+    assert ok.validate().is_empty()
+    // A type-mismatched reserved value is exempt, exactly as for
+    // tenant: on a deny it fails closed at runtime.
+    let mismatched = Policy.new("docs-${frag}", "tenant-${frag}")
+    let deny2 = probe_rule("block-typed-${frag}", Effect.Deny)
+    deny2.add_condition(cond_eq_int("subject.id", 5))
+    mismatched.add_rule(deny2)
+    assert mismatched.validate().is_empty()
+}
+
+test "r8 alias: fullwidth and percent-encoded identifiers refused" {
+    // Separator/dot lookalikes were refused in r7, but a
+    // fullwidth spelling of the whole identifier
+    // (docs -> fullwidth docs) still bypassed a deny selector
+    // under a permit wildcard for any downstream that folds
+    // compatibility forms, and percent-encoded bytes other
+    // than separator/dot (%00, %20) decoded downstream into
+    // characters the raw identifier checks refuse.
+    let frag = "r8authzdiff2130"
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "\u{ff44}\u{ff4f}\u{ff43}\u{ff53}/spec-${frag}")
+        is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/spec%00${frag}") is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/spec%20${frag}") is .Err(_)
+    assert AuthenticatedSubject.new(
+        "\u{ff41}na-${frag}", "tenant-${frag}", one_role("viewer"))
+        is .Err(_)
+    assert AuthenticatedSubject.new(
+        "ana-${frag}", "tenant-${frag}", one_role("\u{ff41}dmin"))
+        is .Err(_)
+    assert AuthenticatedSubject.new(
+        "ana%20${frag}", "tenant-${frag}", one_role("viewer"))
+        is .Err(_)
+    // Selectors carrying the alias are invalid policy too.
+    let p = Policy.new("docs-${frag}", "tenant-${frag}")
+    let r = Rule.permit("r1-${frag}")
+    r.add_role("viewer")
+    r.add_action("\u{ff44}oc:read")
+    r.add_resource("docs/*")
+    p.add_rule(r)
+    assert !p.validate().is_empty()
+    let q = Policy.new("docs-${frag}", "tenant-${frag}")
+    let r2 = Rule.permit("r2-${frag}")
+    r2.add_role("viewer")
+    r2.add_action("doc:read")
+    r2.add_resource("\u{ff44}ocs/*")
+    q.add_rule(r2)
+    assert !q.validate().is_empty()
+    // Ordinary non-ASCII and a bare percent sign still load.
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/caf\u{e9}-${frag}") is .Ok(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/100%_${frag}") is .Ok(_)
+}
+
+// ---------- r9: authz differential (selector/homoglyph/nfd/provenance/mass) ----------
+// Probe fragment r9authzdiff0017: fake tenant/subject/resource ids
+// unique to this lane, never real data.
+
+test "r9 selector: dead reserved condition in selector context is invalid" {
+    // r8 refused a reserved condition that can never hold for
+    // its domain alone. In selector context the same dead guard
+    // survived: a deny on docs/* armed with
+    // eq(resource.id, billing/...) can never be applicable,
+    // because the selector and the condition name disjoint
+    // resources; likewise eq(subject.roles, {admin}) under a
+    // viewer role selector, since a matching subject's
+    // effective roles always contain viewer.
+    let frag = "r9authzdiff0017"
+    let dead = Vec.new<Condition>()
+    dead.push(cond_eq_str("resource.id", "billing/secret-${frag}"))
+    dead.push(cond_prefix("resource.id", "billing/"))
+    let in_dead = Vec.new<str>()
+    in_dead.push("billing/a-${frag}")
+    in_dead.push("billing/b-${frag}")
+    dead.push(cond_in("resource.id", in_dead))
+    for c in dead {
+        let p = Policy.new("docs-${frag}", "tenant-${frag}")
+        p.add_rule(probe_rule("allow-${frag}", Effect.Permit))
+        let deny = probe_rule("block-${frag}", Effect.Deny)
+        deny.add_condition(c.clone())
+        p.add_rule(deny)
+        assert !p.validate().is_empty()
+        let req = make_request(
+            "ana-${frag}", "tenant-${frag}", "viewer",
+            "doc:read", "docs/spec-${frag}")
+        assert p.evaluate(req).is_deny()
+    }
+    // Exact resource selector: ne/substring against the one
+    // resource the selector admits can never hold either.
+    let exact_dead = Vec.new<Condition>()
+    exact_dead.push(cond_ne_str("resource.id", "docs/spec-${frag}"))
+    exact_dead.push(cond_substring("resource.id", "secret-${frag}"))
+    exact_dead.push(cond_prefix("resource.id", "docs/other-${frag}"))
+    for c in exact_dead {
+        let p = Policy.new("docs-${frag}", "tenant-${frag}")
+        let deny = Rule.deny("block-exact-${frag}")
+        deny.add_role("viewer")
+        deny.add_action("doc:read")
+        deny.add_resource("docs/spec-${frag}")
+        deny.add_condition(c.clone())
+        p.add_rule(deny)
+        assert !p.validate().is_empty()
+    }
+    // Role selector x eq(subject.roles, set without the
+    // selected role) is dead; a wildcard selector is not.
+    let role_dead = Vec.new<str>()
+    role_dead.push("admin")
+    role_dead.push("editor")
+    let rp = Policy.new("docs-${frag}", "tenant-${frag}")
+    let rdeny = probe_rule("block-role-${frag}", Effect.Deny)
+    rdeny.add_condition(Condition.new(
+        "subject.roles", Op.Eq, AttrValue.StrSet { v: role_dead }))
+    rp.add_rule(rdeny)
+    assert !rp.validate().is_empty()
+    // Conditions that can hold in selector context stay valid.
+    let ok = Policy.new("docs-${frag}", "tenant-${frag}")
+    let permit = probe_rule("allow-${frag}", Effect.Permit)
+    permit.add_condition(cond_prefix("resource.id", "docs/"))
+    let in_ok = Vec.new<str>()
+    in_ok.push("billing/a-${frag}")
+    in_ok.push("docs/spec-${frag}")
+    permit.add_condition(cond_in("resource.id", in_ok))
+    let role_ok = Vec.new<str>()
+    role_ok.push("viewer")
+    role_ok.push("editor")
+    permit.add_condition(Condition.new(
+        "subject.roles", Op.Eq, AttrValue.StrSet { v: role_ok }))
+    ok.add_rule(permit)
+    assert ok.validate().is_empty()
+    let ok2 = Policy.new("docs-${frag}", "tenant-${frag}")
+    let exact_ok = Rule.permit("allow-exact-${frag}")
+    exact_ok.add_role("*")
+    exact_ok.add_action("doc:read")
+    exact_ok.add_resource("docs/spec-${frag}")
+    exact_ok.add_condition(cond_ne_str("resource.id", "docs/other-${frag}"))
+    exact_ok.add_condition(cond_substring("resource.id", "spec-${frag}"))
+    let any_role = Vec.new<str>()
+    any_role.push("admin")
+    exact_ok.add_condition(Condition.new(
+        "subject.roles", Op.Eq, AttrValue.StrSet { v: any_role }))
+    ok2.add_rule(exact_ok)
+    assert ok2.validate().is_empty()
+    // A type-mismatched reserved value is exempt, exactly as
+    // r8: on a deny it fails closed at runtime.
+    let mismatched = Policy.new("docs-${frag}", "tenant-${frag}")
+    let deny2 = probe_rule("block-typed-${frag}", Effect.Deny)
+    deny2.add_condition(cond_eq_int("resource.id", 5))
+    mismatched.add_rule(deny2)
+    assert mismatched.validate().is_empty()
+}
+
+test "r9 alias: cyrillic greek homoglyph identifiers refused" {
+    // r8 refused fullwidth spellings. A Cyrillic/Greek letter
+    // that renders identically to a Latin one (Cyrillic a in
+    // a fake admin, Greek omicron in a fake docs) is a
+    // different identifier here but the same one to a reader,
+    // log, or admin UI approving it.
+    let frag = "r9authzdiff0017"
+    assert AuthenticatedSubject.new(
+        "ana-${frag}", "tenant-${frag}", one_role("\u{430}dmin"))
+        is .Err(_)
+    assert AuthenticatedSubject.new(
+        "ana-${frag}", "tenant-${frag}", one_role("\u{410}dmin"))
+        is .Err(_)
+    assert AuthenticatedSubject.new(
+        "\u{430}na-${frag}", "tenant-${frag}", one_role("viewer"))
+        is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/\u{441}pec-${frag}") is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "d\u{3bf}cs/spec-${frag}") is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/s\u{3c1}ec-${frag}") is .Err(_)
+    // Selectors carrying the homoglyph are invalid policy too.
+    let p = Policy.new("docs-${frag}", "tenant-${frag}")
+    let r = Rule.permit("r1-${frag}")
+    r.add_role("viewer")
+    r.add_action("d\u{43e}c:read")
+    r.add_resource("docs/*")
+    p.add_rule(r)
+    assert !p.validate().is_empty()
+    let q = Policy.new("docs-${frag}", "tenant-${frag}")
+    let r2 = Rule.permit("r2-${frag}")
+    r2.add_role("\u{430}dmin")
+    r2.add_action("doc:read")
+    r2.add_resource("docs/*")
+    q.add_rule(r2)
+    assert !q.validate().is_empty()
+    // A homoglyph request id denies at evaluate_at.
+    let okp = Policy.new("docs-${frag}", "tenant-${frag}")
+    okp.add_rule(probe_rule("allow-${frag}", Effect.Permit))
+    let req = make_request(
+        "ana-${frag}", "tenant-${frag}", "viewer",
+        "doc:read", "docs/spec-${frag}")
+    assert okp.evaluate_at(req, Evaluation.new(
+        "req-\u{430}-${frag}", 1000, 60)).is_deny()
+    // Ordinary non-ASCII and non-lookalike Cyrillic/Greek load.
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/caf\u{e9}-${frag}") is .Ok(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/\u{436}\u{44f}-${frag}") is .Ok(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/\u{3bb}\u{3c0}-${frag}") is .Ok(_)
+    assert AuthenticatedSubject.new(
+        "\u{436}\u{44f}-${frag}", "tenant-${frag}", one_role("viewer"))
+        is .Ok(_)
+}
+
+test "r9 alias: decomposed nfd identifiers refused nfc loads" {
+    // Byte-exact matching treats cafe + combining acute (NFD)
+    // and precomposed cafe-acute (NFC) as different
+    // identifiers; any downstream that normalises Unicode
+    // folds one onto the other, bypassing an ASCII/NFC deny
+    // selector under a permit wildcard. Combining marks and
+    // canonical-equivalent singletons are refused; the NFC
+    // spelling still loads.
+    let frag = "r9authzdiff0017"
+    assert AuthenticatedSubject.new(
+        "cafe\u{301}-${frag}", "tenant-${frag}", one_role("viewer"))
+        is .Err(_)
+    assert AuthenticatedSubject.new(
+        "ana-${frag}", "tenant-${frag}", one_role("viewe\u{301}r"))
+        is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/cafe\u{301}-${frag}") is .Err(_)
+    assert AuthenticatedSubject.new(
+        "\u{1100}\u{1161}-${frag}", "tenant-${frag}", one_role("viewer"))
+        is .Err(_)
+    assert AuthenticatedSubject.new(
+        "\u{212a}elvin-${frag}", "tenant-${frag}", one_role("viewer"))
+        is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/\u{2126}-${frag}") is .Err(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/\u{212b}-${frag}") is .Err(_)
+    let p = Policy.new("docs-${frag}", "tenant-${frag}")
+    let r = Rule.permit("r1-${frag}")
+    r.add_role("viewer")
+    r.add_action("doc:rea\u{301}d")
+    r.add_resource("docs/*")
+    p.add_rule(r)
+    assert !p.validate().is_empty()
+    // A dead reserved condition on the NFD spelling is invalid.
+    let deadp = Policy.new("docs-${frag}", "tenant-${frag}")
+    let deny = probe_rule("block-${frag}", Effect.Deny)
+    deny.add_condition(cond_eq_str("subject.id", "cafe\u{301}-${frag}"))
+    deadp.add_rule(deny)
+    assert !deadp.validate().is_empty()
+    // NFC, composed Hangul, and CJK still load.
+    assert AuthenticatedSubject.new(
+        "caf\u{e9}-${frag}", "tenant-${frag}", one_role("viewer"))
+        is .Ok(_)
+    assert ResourceSnapshot.new(
+        "tenant-${frag}", "docs/caf\u{e9}-${frag}") is .Ok(_)
+    assert AuthenticatedSubject.new(
+        "\u{ac00}-${frag}", "tenant-${frag}", one_role("viewer"))
+        is .Ok(_)
+}
+
+test "r9 provenance: cross-source duplicate never outranks owning source" {
+    // Duplicate keys across sources: a misplaced copy in a
+    // non-owning source must neither outrank nor rescue the
+    // owning source's value, even when the owning source
+    // itself carries a duplicate (ambiguous: neither copy).
+    let frag = "r9authzdiff0017"
+    let principal = AuthenticatedSubject {
+        subject_id: "ana-${frag}", tenant: "tenant-${frag}",
+        role_names: one_role("viewer"),
+        subject_attrs: Vec.new<Attr>() }
+    principal.subject_attrs.push(attr_bool("env.mfa", true))
+    principal.subject_attrs.push(attr_str("subject.dept", "ops-${frag}"))
+    let context = ServerContext { env_attrs: Vec.new<Attr>() }
+    context.env_attrs.push(attr_bool("env.mfa", false))
+    context.env_attrs.push(attr_bool("env.mfa", true))
+    context.env_attrs.push(attr_str("subject.dept", "forged-${frag}"))
+    context.env_attrs.push(attr_str("resource.owner", "forged-${frag}"))
+    let snapshot = ResourceSnapshot {
+        tenant: "tenant-${frag}", resource_id: "docs/spec-${frag}",
+        resource_attrs: Vec.new<Attr>() }
+    snapshot.resource_attrs.push(attr_str("resource.owner", "ana-${frag}"))
+    snapshot.resource_attrs.push(attr_bool("env.mfa", true))
+    snapshot.resource_attrs.push(attr_str("subject.dept", "forged-${frag}"))
+    let req = Request.new(principal, "doc:read", snapshot, context)
+    assert req.get_attr("env.mfa") is .None
+    assert value_text(req.get_attr("resource.owner")
+        ?? AttrValue.Str { v: "absent" }) == "ana-${frag}"
+    assert value_text(req.get_attr("subject.dept")
+        ?? AttrValue.Str { v: "absent" }) == "ops-${frag}"
+    let mfa_attrs: u64 = 0
+    for a in req.attrs() {
+        if a.key == "env.mfa" { mfa_attrs = mfa_attrs + 1 }
+    }
+    assert mfa_attrs == 0
+    let p = Policy.new("docs-${frag}", "tenant-${frag}")
+    p.add_rule(probe_rule("allow-${frag}", Effect.Permit))
+    assert p.evaluate(req).is_deny()
+    // Owning source single copy + misplaced duplicates in both
+    // other sources: the owning value, exactly once.
+    let principal2 = AuthenticatedSubject {
+        subject_id: "ana-${frag}", tenant: "tenant-${frag}",
+        role_names: one_role("viewer"),
+        subject_attrs: Vec.new<Attr>() }
+    principal2.subject_attrs.push(attr_bool("env.mfa", true))
+    principal2.subject_attrs.push(attr_bool("env.mfa", true))
+    let context2 = ServerContext { env_attrs: Vec.new<Attr>() }
+    context2.env_attrs.push(attr_bool("env.mfa", false))
+    let snapshot2 = ResourceSnapshot {
+        tenant: "tenant-${frag}", resource_id: "docs/spec-${frag}",
+        resource_attrs: Vec.new<Attr>() }
+    snapshot2.resource_attrs.push(attr_bool("env.mfa", true))
+    snapshot2.resource_attrs.push(attr_bool("env.mfa", true))
+    let req2 = Request.new(principal2, "doc:read", snapshot2, context2)
+    assert value_text(req2.get_attr("env.mfa")
+        ?? AttrValue.Str { v: "absent" }) == "false"
+    let mfa2: u64 = 0
+    for a in req2.attrs() {
+        if a.key == "env.mfa" { mfa2 = mfa2 + 1 }
+    }
+    assert mfa2 == 1
+}
+
+test "r9 mass-assignment: privileged attr aliases and json extra keys refused" {
+    // Reserved keys cannot be set, but their mass-assignment
+    // spellings could: subject.tenant_id / subject.role /
+    // subject.is_admin (and separator variants a downstream
+    // mapper folds onto them) were ordinary attributes a
+    // merged profile body could plant, diverging from the
+    // engine-injected tenant/roles a reader expects.
+    let frag = "r9authzdiff0017"
+    let principal = must_subject(AuthenticatedSubject.new(
+        "ana-${frag}", "tenant-${frag}", one_role("viewer")))
+    assert !principal.set_attr(
+        attr_str("subject.tenant_id", "tenant-b-${frag}")).is_empty()
+    assert !principal.set_attr(
+        attr_str("subject.role", "admin")).is_empty()
+    assert !principal.set_attr(
+        attr_bool("subject.is_admin", true)).is_empty()
+    assert !principal.set_attr(
+        attr_str("subject.tenant-id", "tenant-b-${frag}")).is_empty()
+    assert !principal.set_attr(
+        attr_str("subject.tenant.id", "tenant-b-${frag}")).is_empty()
+    assert !principal.set_attr(
+        attr_str("subject._id", "mallory-${frag}")).is_empty()
+    let snapshot = must_resource(ResourceSnapshot.new(
+        "tenant-${frag}", "docs/spec-${frag}"))
+    assert !snapshot.set_attr(
+        attr_str("resource.tenant_id", "tenant-b-${frag}")).is_empty()
+    let context = ServerContext.new()
+    assert !context.set_attr(
+        attr_str("env.tenant_id", "tenant-b-${frag}")).is_empty()
+    assert !context.set_attr(attr_str("env.role", "admin")).is_empty()
+    // Hand-built lists carrying the alias are dropped, not
+    // reported, and evaluate denies the request.
+    let forged = AuthenticatedSubject {
+        subject_id: "ana-${frag}", tenant: "tenant-${frag}",
+        role_names: one_role("viewer"),
+        subject_attrs: Vec.new<Attr>() }
+    forged.subject_attrs.push(
+        attr_str("subject.tenant_id", "tenant-b-${frag}"))
+    forged.subject_attrs.push(attr_bool("subject.is_admin", true))
+    let req = Request.new(
+        forged, "doc:read", snapshot, ServerContext.new())
+    assert req.get_attr("subject.tenant_id") is .None
+    assert req.get_attr("subject.is_admin") is .None
+    assert value_text(req.get_attr("subject.tenant")
+        ?? AttrValue.Str { v: "absent" }) == "tenant-${frag}"
+    // A condition on the alias is invalid policy: the author
+    // must name the reserved key the engine actually injects.
+    let p = Policy.new("docs-${frag}", "tenant-${frag}")
+    let permit = probe_rule("allow-${frag}", Effect.Permit)
+    permit.add_condition(cond_eq_bool("subject.is_admin", true))
+    p.add_rule(permit)
+    assert !p.validate().is_empty()
+    assert p.evaluate(req).is_deny()
+    // Policy JSON mass-assignment spellings stay refused at
+    // every level: extra root/rule/condition keys never bind.
+    assert parse_policy_json(
+        "{\"name\":\"x-${frag}\",\"tenant_id\":\"tenant-${frag}\",\"is_admin\":true,\"rules\":[]}")
+        is .Err(_)
+    assert parse_policy_json(
+        "{\"name\":\"x-${frag}\",\"tenant_id\":\"tenant-${frag}\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"tenant_id\":\"tenant-b-${frag}\"}]}")
+        is .Err(_)
+    assert parse_policy_json(
+        "{\"name\":\"x-${frag}\",\"tenant_id\":\"tenant-${frag}\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"role\":\"admin\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"]}]}")
+        is .Err(_)
+    assert parse_policy_json(
+        "{\"name\":\"x-${frag}\",\"tenant_id\":\"tenant-${frag}\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"subject.is_admin\",\"op\":\"eq\",\"value\":true}]}]}")
+        is .Err(_)
+    // Ordinary attributes that merely resemble the aliases load.
+    assert principal.set_attr(
+        attr_str("subject.dept", "ops-${frag}")).is_empty()
+    assert principal.set_attr(
+        attr_str("subject.tenant_name", "Tenant ${frag}")).is_empty()
+    assert principal.set_attr(
+        attr_str("subject.role_title", "viewer")).is_empty()
+    assert snapshot.set_attr(
+        attr_str("resource.owner", "ana-${frag}")).is_empty()
+    assert snapshot.set_attr(
+        attr_str("resource.owner_id", "ana-${frag}")).is_empty()
+    assert context.set_attr(attr_bool("env.mfa", true)).is_empty()
+}
