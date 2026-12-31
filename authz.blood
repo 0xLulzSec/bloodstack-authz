@@ -1,0 +1,1078 @@
+namespace bloodstack_authz
+
+// bloodstack-authz: a formal authorization policy engine in pure Blood.
+//
+// Model: RBAC (roles with transitive inheritance) combined with ABAC
+// (attribute conditions on subject, resource, and environment keys).
+//
+// Combining algorithm (deny-overrides), stated once and used everywhere:
+//   let D = applicable deny rules, P = applicable permit rules
+//   if D is non-empty  -> Deny
+//   else if P non-empty -> Permit
+//   else                -> Deny   (default deny)
+//
+// Consequences that the property tests pin down:
+//   * a matched deny rule always wins over every permit rule;
+//   * a Permit decision always names at least one matched permit rule;
+//   * rule order never changes the effect;
+//   * adding a deny rule never turns a Deny into a Permit.
+//
+// A rule is applicable when its role selector matches one of the
+// subject's effective roles, its action selector matches the action,
+// its resource selector matches the resource, and every condition
+// holds. An empty selector matches nothing (fail closed); "*" is the
+// explicit wildcard. A condition over an attribute the request does
+// not carry is false for every operator, including "ne": absence is
+// never evidence.
+//
+// Obligations ride on rules. A decision carries the obligations of
+// the winning side only (deny rules for a rule-driven Deny, permit
+// rules for a Permit, none for a default Deny), deduplicated by
+// kind and detail. The caller must discharge every obligation before
+// acting on the decision; an obligation that cannot be discharged
+// means the action must not proceed.
+
+@derive(Copy)
+pub enum Effect {
+    Permit
+    Deny
+}
+
+@derive(Copy)
+pub enum Op {
+    Eq
+    Ne
+    In
+    Contains
+    Gt
+    Gte
+    Lt
+    Lte
+    Prefix
+    Exists
+}
+
+pub enum AttrValue {
+    Str { v: str }
+    Int { v: i64 }
+    Bool { v: bool }
+    StrSet { v: Vec<str> }
+}
+
+pub struct Attr {
+    pub key: str
+    pub value: AttrValue
+}
+
+pub struct Condition {
+    pub attr: str
+    pub op: Op
+    pub value: AttrValue
+}
+
+pub struct Obligation {
+    pub kind: str
+    pub detail: str
+}
+
+pub struct Rule {
+    pub id: str
+    pub effect: Effect
+    pub roles: Vec<str>
+    pub actions: Vec<str>
+    pub resources: Vec<str>
+    pub conditions: Vec<Condition>
+    pub obligations: Vec<Obligation>
+}
+
+pub struct RoleEdge {
+    pub role: str
+    pub inherits: str
+}
+
+pub struct Policy {
+    pub name: str
+    pub rules: Vec<Rule>
+    pub role_edges: Vec<RoleEdge>
+}
+
+pub struct Request {
+    pub subject: str
+    pub roles: Vec<str>
+    pub action: str
+    pub resource: str
+    pub attrs: Vec<Attr>
+}
+
+pub struct TraceEntry {
+    pub rule_id: str
+    pub effect: Effect
+    pub applicable: bool
+    pub detail: str
+}
+
+pub struct Decision {
+    pub effect: Effect
+    pub reason: str
+    pub policy_name: str
+    pub subject: str
+    pub action: str
+    pub resource: str
+    pub effective_roles: Vec<str>
+    pub matched_permits: Vec<str>
+    pub matched_denies: Vec<str>
+    pub obligations: Vec<Obligation>
+    pub trace: Vec<TraceEntry>
+}
+
+// ---------- names ----------
+
+pub fn effect_name(e: Effect) -> str {
+    match e {
+        Effect.Permit => "permit",
+        Effect.Deny => "deny",
+    }
+}
+
+pub fn op_name(op: Op) -> str {
+    match op {
+        Op.Eq => "eq",
+        Op.Ne => "ne",
+        Op.In => "in",
+        Op.Contains => "contains",
+        Op.Gt => "gt",
+        Op.Gte => "gte",
+        Op.Lt => "lt",
+        Op.Lte => "lte",
+        Op.Prefix => "prefix",
+        Op.Exists => "exists",
+    }
+}
+
+pub fn parse_op(name: str) -> Option<Op> {
+    if name == "eq" { return .Some(Op.Eq) }
+    if name == "ne" { return .Some(Op.Ne) }
+    if name == "in" { return .Some(Op.In) }
+    if name == "contains" { return .Some(Op.Contains) }
+    if name == "gt" { return .Some(Op.Gt) }
+    if name == "gte" { return .Some(Op.Gte) }
+    if name == "lt" { return .Some(Op.Lt) }
+    if name == "lte" { return .Some(Op.Lte) }
+    if name == "prefix" { return .Some(Op.Prefix) }
+    if name == "exists" { return .Some(Op.Exists) }
+    .None
+}
+
+pub fn value_text(value: AttrValue) -> str {
+    match value {
+        AttrValue.Str { v } => v.clone(),
+        AttrValue.Int { v } => "${v}",
+        AttrValue.Bool { v } => "${v}",
+        AttrValue.StrSet { v } => "[${std.text.join(v, ", ")}]",
+    }
+}
+
+// ---------- constructors ----------
+
+pub fn attr_str(key: str, value: str) -> Attr {
+    Attr { key: key.clone(), value: AttrValue.Str { v: value.clone() } }
+}
+
+pub fn attr_int(key: str, value: i64) -> Attr {
+    Attr { key: key.clone(), value: AttrValue.Int { v: value } }
+}
+
+pub fn attr_bool(key: str, value: bool) -> Attr {
+    Attr { key: key.clone(), value: AttrValue.Bool { v: value } }
+}
+
+pub fn attr_set(key: str, value: Vec<str>) -> Attr {
+    Attr { key: key.clone(), value: AttrValue.StrSet { v: value.clone() } }
+}
+
+pub fn Condition.new(attr: str, op: Op, value: AttrValue) -> Condition {
+    Condition { attr: attr.clone(), op: op, value: value.clone() }
+}
+
+pub fn cond_eq_str(attr: str, value: str) -> Condition {
+    Condition.new(attr, Op.Eq, AttrValue.Str { v: value.clone() })
+}
+
+pub fn cond_eq_int(attr: str, value: i64) -> Condition {
+    Condition.new(attr, Op.Eq, AttrValue.Int { v: value })
+}
+
+pub fn cond_eq_bool(attr: str, value: bool) -> Condition {
+    Condition.new(attr, Op.Eq, AttrValue.Bool { v: value })
+}
+
+pub fn cond_ne_str(attr: str, value: str) -> Condition {
+    Condition.new(attr, Op.Ne, AttrValue.Str { v: value.clone() })
+}
+
+pub fn cond_in(attr: str, values: Vec<str>) -> Condition {
+    Condition.new(attr, Op.In, AttrValue.StrSet { v: values.clone() })
+}
+
+pub fn cond_contains(attr: str, value: str) -> Condition {
+    Condition.new(attr, Op.Contains, AttrValue.Str { v: value.clone() })
+}
+
+pub fn cond_gt(attr: str, value: i64) -> Condition {
+    Condition.new(attr, Op.Gt, AttrValue.Int { v: value })
+}
+
+pub fn cond_gte(attr: str, value: i64) -> Condition {
+    Condition.new(attr, Op.Gte, AttrValue.Int { v: value })
+}
+
+pub fn cond_lt(attr: str, value: i64) -> Condition {
+    Condition.new(attr, Op.Lt, AttrValue.Int { v: value })
+}
+
+pub fn cond_lte(attr: str, value: i64) -> Condition {
+    Condition.new(attr, Op.Lte, AttrValue.Int { v: value })
+}
+
+pub fn cond_prefix(attr: str, value: str) -> Condition {
+    Condition.new(attr, Op.Prefix, AttrValue.Str { v: value.clone() })
+}
+
+pub fn cond_exists(attr: str) -> Condition {
+    Condition.new(attr, Op.Exists, AttrValue.Bool { v: true })
+}
+
+pub fn Obligation.new(kind: str, detail: str) -> Obligation {
+    Obligation { kind: kind.clone(), detail: detail.clone() }
+}
+
+pub fn Rule.new(id: str, effect: Effect) -> Rule {
+    Rule {
+        id: id.clone(),
+        effect: effect,
+        roles: Vec.new<str>(),
+        actions: Vec.new<str>(),
+        resources: Vec.new<str>(),
+        conditions: Vec.new<Condition>(),
+        obligations: Vec.new<Obligation>(),
+    }
+}
+
+pub fn Rule.permit(id: str) -> Rule { Rule.new(id, Effect.Permit) }
+
+pub fn Rule.deny(id: str) -> Rule { Rule.new(id, Effect.Deny) }
+
+pub fn Rule.add_role(mut r: Rule, role: str) {
+    if !r.roles.contains(role) { r.roles.push(role.clone()) }
+}
+
+pub fn Rule.add_action(mut r: Rule, action: str) {
+    if !r.actions.contains(action) { r.actions.push(action.clone()) }
+}
+
+pub fn Rule.add_resource(mut r: Rule, resource: str) {
+    if !r.resources.contains(resource) { r.resources.push(resource.clone()) }
+}
+
+pub fn Rule.add_condition(mut r: Rule, condition: Condition) {
+    r.conditions.push(condition.clone())
+}
+
+pub fn Rule.add_obligation(mut r: Rule, obligation: Obligation) {
+    r.obligations.push(obligation.clone())
+}
+
+pub fn Policy.new(name: str) -> Policy {
+    Policy {
+        name: name.clone(),
+        rules: Vec.new<Rule>(),
+        role_edges: Vec.new<RoleEdge>(),
+    }
+}
+
+pub fn Policy.add_rule(mut p: Policy, rule: Rule) {
+    p.rules.push(rule.clone())
+}
+
+// `role` inherits every permission granted to `parent`, transitively.
+pub fn Policy.inherit(mut p: Policy, role: str, parent: str) {
+    for e in p.role_edges {
+        if e.role == role && e.inherits == parent { return }
+    }
+    p.role_edges.push(RoleEdge { role: role.clone(), inherits: parent.clone() })
+}
+
+pub fn Request.new(subject: str, action: str, resource: str) -> Request {
+    Request {
+        subject: subject.clone(),
+        roles: Vec.new<str>(),
+        action: action.clone(),
+        resource: resource.clone(),
+        attrs: Vec.new<Attr>(),
+    }
+}
+
+pub fn Request.add_role(mut r: Request, role: str) {
+    if !r.roles.contains(role) { r.roles.push(role.clone()) }
+}
+
+// Setting an attribute replaces any earlier value for the same key,
+// so a request carries at most one value per key.
+pub fn Request.set_attr(mut r: Request, attr: Attr) {
+    let kept = Vec.new<Attr>()
+    for a in r.attrs {
+        if a.key != attr.key { kept.push(a.clone()) }
+    }
+    kept.push(attr.clone())
+    r.attrs = kept
+}
+
+pub fn Request.get_attr(r: Request, key: str) -> Option<AttrValue> {
+    for a in r.attrs {
+        if a.key == key { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+// ---------- pattern matching ----------
+
+// Exact match, "*" for anything, or a trailing "/*" / ":*" segment
+// wildcard that matches by prefix: "docs/*" matches "docs/a/b" and
+// "doc:*" matches "doc:read". No other glob syntax exists.
+pub fn pattern_match(pattern: str, value: str) -> bool {
+    if pattern == "*" { return true }
+    if pattern.ends_with("/*") || pattern.ends_with(":*") {
+        return value.starts_with(pattern[0..pattern.len() - 1])
+    }
+    pattern == value
+}
+
+fn selector_match(selectors: Vec<str>, value: str) -> bool {
+    for s in selectors {
+        if pattern_match(s, value) { return true }
+    }
+    false
+}
+
+fn role_selector_match(selectors: Vec<str>, effective_roles: Vec<str>) -> bool {
+    for s in selectors {
+        if s == "*" && !effective_roles.is_empty() { return true }
+        if effective_roles.contains(s) { return true }
+    }
+    false
+}
+
+// ---------- role closure ----------
+
+// Least fixed point of the inheritance edges over the given roles.
+// Cycles terminate: a role is added at most once.
+pub fn Policy.effective_roles(p: Policy, roles: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for r in roles {
+        if !out.contains(r) { out.push(r.clone()) }
+    }
+    loop {
+        let grew = false
+        for e in p.role_edges {
+            if out.contains(e.role) && !out.contains(e.inherits) {
+                out.push(e.inherits.clone())
+                grew = true
+            }
+        }
+        if !grew { break }
+    }
+    out
+}
+
+// ---------- condition evaluation ----------
+
+fn values_equal(a: AttrValue, b: AttrValue) -> bool {
+    match a {
+        AttrValue.Str { v } => match b {
+            AttrValue.Str { v: w } => v == w,
+            _ => false,
+        },
+        AttrValue.Int { v } => match b {
+            AttrValue.Int { v: w } => v == w,
+            _ => false,
+        },
+        AttrValue.Bool { v } => match b {
+            AttrValue.Bool { v: w } => v == w,
+            _ => false,
+        },
+        AttrValue.StrSet { v } => match b {
+            AttrValue.StrSet { v: w } => {
+                if v.len() != w.len() { return false }
+                for x in v {
+                    if !w.contains(x) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+// Returns "" when the condition holds, else why it does not.
+fn condition_failure(c: Condition, request: Request) -> str {
+    let found = request.get_attr(c.attr)
+    if found is .None {
+        return "attribute ${c.attr} is absent"
+    }
+    let actual = found ?? AttrValue.Bool { v: false }
+    if c.op is .Exists { return "" }
+    if c.op is .Eq {
+        if values_equal(actual, c.value) { return "" }
+        return "${c.attr} is ${value_text(actual)}, not ${value_text(c.value)}"
+    }
+    if c.op is .Ne {
+        if !values_equal(actual, c.value) { return "" }
+        return "${c.attr} equals the excluded value ${value_text(c.value)}"
+    }
+    if c.op is .In {
+        let ok = match c.value {
+            AttrValue.StrSet { v } => match actual {
+                AttrValue.Str { v: s } => v.contains(s),
+                _ => false,
+            },
+            _ => false,
+        }
+        if ok { return "" }
+        return "${c.attr} is ${value_text(actual)}, outside ${value_text(c.value)}"
+    }
+    if c.op is .Contains {
+        let ok = match actual {
+            AttrValue.StrSet { v } => match c.value {
+                AttrValue.Str { v: s } => v.contains(s),
+                _ => false,
+            },
+            AttrValue.Str { v } => match c.value {
+                AttrValue.Str { v: s } => v.contains(s),
+                _ => false,
+            },
+            _ => false,
+        }
+        if ok { return "" }
+        return "${c.attr} does not contain ${value_text(c.value)}"
+    }
+    if c.op is .Prefix {
+        let ok = match actual {
+            AttrValue.Str { v } => match c.value {
+                AttrValue.Str { v: s } => v.starts_with(s),
+                _ => false,
+            },
+            _ => false,
+        }
+        if ok { return "" }
+        return "${c.attr} is ${value_text(actual)}, without prefix ${value_text(c.value)}"
+    }
+    // Ordered comparisons are integer-only; other types never hold.
+    let pair: Option<i64> = match actual {
+        AttrValue.Int { v } => match c.value {
+            AttrValue.Int { v: w } => .Some(v - w),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    if pair is .None {
+        return "${c.attr} is ${value_text(actual)}, not an integer comparable to ${value_text(c.value)}"
+    }
+    let diff = pair ?? 0
+    let ok = match c.op {
+        Op.Gt => diff > 0,
+        Op.Gte => diff >= 0,
+        Op.Lt => diff < 0,
+        Op.Lte => diff <= 0,
+        _ => false,
+    }
+    if ok { return "" }
+    "${c.attr} is ${value_text(actual)}, failing ${op_name(c.op)} ${value_text(c.value)}"
+}
+
+// ---------- evaluation ----------
+
+fn rule_trace(rule: Rule, request: Request, effective_roles: Vec<str>) -> TraceEntry {
+    let failures = Vec.new<str>()
+    if !role_selector_match(rule.roles, effective_roles) {
+        failures.push("role selector [${std.text.join(rule.roles, ", ")}] does not match effective roles [${std.text.join(effective_roles, ", ")}]")
+    }
+    if !selector_match(rule.actions, request.action) {
+        failures.push("action selector [${std.text.join(rule.actions, ", ")}] does not match ${request.action}")
+    }
+    if !selector_match(rule.resources, request.resource) {
+        failures.push("resource selector [${std.text.join(rule.resources, ", ")}] does not match ${request.resource}")
+    }
+    for c in rule.conditions {
+        let failure = condition_failure(c, request)
+        if !failure.is_empty() {
+            failures.push("condition ${c.attr} ${op_name(c.op)} ${value_text(c.value)}: ${failure}")
+        }
+    }
+    if failures.is_empty() {
+        return TraceEntry {
+            rule_id: rule.id.clone(),
+            effect: rule.effect,
+            applicable: true,
+            detail: "matched",
+        }
+    }
+    TraceEntry {
+        rule_id: rule.id.clone(),
+        effect: rule.effect,
+        applicable: false,
+        detail: std.text.join(failures, "; "),
+    }
+}
+
+fn collect_obligations(p: Policy, winning_ids: Vec<str>) -> Vec<Obligation> {
+    let out = Vec.new<Obligation>()
+    for rule in p.rules {
+        if !winning_ids.contains(rule.id) { continue }
+        for o in rule.obligations {
+            let seen = false
+            for existing in out {
+                if existing.kind == o.kind && existing.detail == o.detail {
+                    seen = true
+                }
+            }
+            if !seen { out.push(o.clone()) }
+        }
+    }
+    out
+}
+
+pub fn Policy.evaluate(p: Policy, request: Request) -> Decision {
+    let effective = p.effective_roles(request.roles)
+    let trace = Vec.new<TraceEntry>()
+    let permits = Vec.new<str>()
+    let denies = Vec.new<str>()
+    for rule in p.rules {
+        let entry = rule_trace(rule, request, effective)
+        if entry.applicable {
+            if rule.effect is .Permit {
+                permits.push(rule.id.clone())
+            } else {
+                denies.push(rule.id.clone())
+            }
+        }
+        trace.push(entry)
+    }
+    let effect = Effect.Deny
+    let reason = ""
+    let obligations = Vec.new<Obligation>()
+    if !denies.is_empty() {
+        effect = Effect.Deny
+        reason = "deny rule matched; deny-overrides decides"
+        obligations = collect_obligations(p, denies)
+    } else if !permits.is_empty() {
+        effect = Effect.Permit
+        reason = "permit rule matched and no deny rule matched"
+        obligations = collect_obligations(p, permits)
+    } else {
+        effect = Effect.Deny
+        reason = "no rule matched; default deny"
+    }
+    Decision {
+        effect: effect,
+        reason: reason,
+        policy_name: p.name.clone(),
+        subject: request.subject.clone(),
+        action: request.action.clone(),
+        resource: request.resource.clone(),
+        effective_roles: effective,
+        matched_permits: permits,
+        matched_denies: denies,
+        obligations: obligations,
+        trace: trace,
+    }
+}
+
+pub fn evaluate(p: Policy, request: Request) -> Decision {
+    p.evaluate(request)
+}
+
+pub fn Decision.is_permit(d: Decision) -> bool { d.effect is .Permit }
+
+pub fn Decision.is_deny(d: Decision) -> bool { d.effect is .Deny }
+
+// Human-readable account of a decision: the verdict, why, which rules
+// matched, the obligations to discharge, and the per-rule trace.
+pub fn Decision.explain(d: Decision) -> str {
+    let out = ""
+    out.push("decision: ${effect_name(d.effect)}\n")
+    out.push("policy: ${d.policy_name}\n")
+    out.push("subject: ${d.subject} action: ${d.action} resource: ${d.resource}\n")
+    out.push("effective roles: [${std.text.join(d.effective_roles, ", ")}]\n")
+    out.push("reason: ${d.reason}\n")
+    let permit_text = if d.matched_permits.is_empty() { "(none)" } else { std.text.join(d.matched_permits, ", ") }
+    let deny_text = if d.matched_denies.is_empty() { "(none)" } else { std.text.join(d.matched_denies, ", ") }
+    out.push("matched permit rules: ${permit_text}\n")
+    out.push("matched deny rules: ${deny_text}\n")
+    if d.obligations.is_empty() {
+        out.push("obligations: (none)\n")
+    } else {
+        let parts = Vec.new<str>()
+        for o in d.obligations {
+            if o.detail.is_empty() {
+                parts.push(o.kind.clone())
+            } else {
+                parts.push("${o.kind}:${o.detail}")
+            }
+        }
+        out.push("obligations: ${std.text.join(parts, ", ")}\n")
+    }
+    out.push("trace:\n")
+    for entry in d.trace {
+        let mark = if entry.applicable { "applicable" } else { "not applicable" }
+        out.push("  [${effect_name(entry.effect)}] ${entry.rule_id}: ${mark} - ${entry.detail}\n")
+    }
+    out
+}
+
+pub fn explain(d: Decision) -> str { d.explain() }
+
+// ---------- validation ----------
+
+// Structural checks a policy should pass before it is trusted.
+// Returns every problem found; an empty list means the policy is
+// well-formed. Evaluation itself never depends on this having run.
+pub fn Policy.validate(p: Policy) -> Vec<str> {
+    let problems = Vec.new<str>()
+    if p.name.is_empty() { problems.push("policy name is empty") }
+    let ids = Vec.new<str>()
+    for rule in p.rules {
+        if rule.id.is_empty() { problems.push("a rule has an empty id") }
+        if ids.contains(rule.id) {
+            problems.push("duplicate rule id: ${rule.id}")
+        } else {
+            ids.push(rule.id.clone())
+        }
+        if rule.roles.is_empty() {
+            problems.push("rule ${rule.id} has an empty role selector")
+        }
+        if rule.actions.is_empty() {
+            problems.push("rule ${rule.id} has an empty action selector")
+        }
+        if rule.resources.is_empty() {
+            problems.push("rule ${rule.id} has an empty resource selector")
+        }
+        for c in rule.conditions {
+            if c.attr.is_empty() {
+                problems.push("rule ${rule.id} has a condition with an empty attribute")
+            }
+        }
+        for o in rule.obligations {
+            if o.kind.is_empty() {
+                problems.push("rule ${rule.id} has an obligation with an empty kind")
+            }
+        }
+    }
+    for e in p.role_edges {
+        if e.role.is_empty() || e.inherits.is_empty() {
+            problems.push("a role inheritance edge has an empty role")
+        }
+        if e.role == e.inherits {
+            problems.push("role ${e.role} inherits from itself")
+        } else {
+            // A cycle exists when the parent can already reach the role.
+            let start = Vec.new<str>()
+            start.push(e.inherits.clone())
+            if p.effective_roles(start).contains(e.role) {
+                problems.push("role inheritance cycle through ${e.role} and ${e.inherits}")
+            }
+        }
+    }
+    problems
+}
+
+// ---------- JSON ----------
+
+fn json_escape(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b < 32 {
+            let hex = "0123456789abcdef"
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        } else {
+            out.push(s[i..i + 1])
+        }
+        i = i + 1
+    }
+    out.push("\"")
+    out
+}
+
+fn json_str_array(values: Vec<str>) -> str {
+    let parts = Vec.new<str>()
+    for v in values { parts.push(json_escape(v)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn json_value(value: AttrValue) -> str {
+    match value {
+        AttrValue.Str { v } => json_escape(v),
+        AttrValue.Int { v } => "${v}",
+        AttrValue.Bool { v } => "${v}",
+        AttrValue.StrSet { v } => json_str_array(v),
+    }
+}
+
+pub fn policy_to_json(p: Policy) -> str {
+    let out = "{\"name\":${json_escape(p.name)},\"roles\":{"
+    let children = Vec.new<str>()
+    for e in p.role_edges {
+        if !children.contains(e.role) { children.push(e.role.clone()) }
+    }
+    let role_parts = Vec.new<str>()
+    for child in children {
+        let parents = Vec.new<str>()
+        for e in p.role_edges {
+            if e.role == child { parents.push(e.inherits.clone()) }
+        }
+        role_parts.push("${json_escape(child)}:${json_str_array(parents)}")
+    }
+    out.push(std.text.join(role_parts, ","))
+    out.push("},\"rules\":[")
+    let rule_parts = Vec.new<str>()
+    for rule in p.rules {
+        let text = "{\"id\":${json_escape(rule.id)},\"effect\":${json_escape(effect_name(rule.effect))}"
+        text.push(",\"roles\":${json_str_array(rule.roles)}")
+        text.push(",\"actions\":${json_str_array(rule.actions)}")
+        text.push(",\"resources\":${json_str_array(rule.resources)}")
+        text.push(",\"conditions\":[")
+        let cond_parts = Vec.new<str>()
+        for c in rule.conditions {
+            cond_parts.push("{\"attr\":${json_escape(c.attr)},\"op\":${json_escape(op_name(c.op))},\"value\":${json_value(c.value)}}")
+        }
+        text.push(std.text.join(cond_parts, ","))
+        text.push("],\"obligations\":[")
+        let obligation_parts = Vec.new<str>()
+        for o in rule.obligations {
+            obligation_parts.push("{\"kind\":${json_escape(o.kind)},\"detail\":${json_escape(o.detail)}}")
+        }
+        text.push(std.text.join(obligation_parts, ","))
+        text.push("]}")
+        rule_parts.push(text)
+    }
+    out.push(std.text.join(rule_parts, ","))
+    out.push("]}")
+    out
+}
+
+fn node_keys(node: std.json.DocNode) -> Vec<str> {
+    let keys = Vec.new<str>()
+    let fields = node.fields()
+    loop {
+        let f = fields.next(node)
+        if f is .None { break }
+        let field = match f { .Some(v) => v, .None => break }
+        keys.push(field.key_str())
+    }
+    keys
+}
+
+fn unknown_key(node: std.json.DocNode, allowed: Vec<str>, context: str) -> str {
+    for key in node_keys(node) {
+        if !allowed.contains(key) {
+            return "${context} has an unknown key: ${key}"
+        }
+    }
+    ""
+}
+
+fn node_str_array(node: std.json.DocNode, context: str) -> Result<Vec<str>, str> {
+    if !node.is_array() {
+        return .Err("${context} must be an array of strings")
+    }
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= node.len() { break }
+        let elem = node.at(i)
+        let value: Option<str> = match elem {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        }
+        if value is .None {
+            return .Err("${context} must be an array of strings")
+        }
+        out.push(value ?? "")
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+fn node_attr_value(node: std.json.DocNode, context: str) -> Result<AttrValue, str> {
+    if node.is_str() {
+        return .Ok(AttrValue.Str { v: node.as_str() ?? "" })
+    }
+    if node.is_bool() {
+        return .Ok(AttrValue.Bool { v: node.as_bool() ?? false })
+    }
+    if node.is_array() {
+        let values = node_str_array(node, context)
+        match values {
+            .Ok(v) => return .Ok(AttrValue.StrSet { v: v }),
+            .Err(m) => return .Err(m),
+        }
+    }
+    if node.is_number() {
+        let n = node.as_i64()
+        if n is .None {
+            return .Err("${context} must be an integer, string, boolean, or string array")
+        }
+        return .Ok(AttrValue.Int { v: n ?? 0 })
+    }
+    .Err("${context} must be an integer, string, boolean, or string array")
+}
+
+fn parse_condition(node: std.json.DocNode, rule_id: str) -> Result<Condition, str> {
+    if !node.is_object() {
+        return .Err("rule ${rule_id} has a condition that is not an object")
+    }
+    let allowed = Vec.new<str>()
+    allowed.push("attr")
+    allowed.push("op")
+    allowed.push("value")
+    let bad = unknown_key(node, allowed, "condition of rule ${rule_id}")
+    if !bad.is_empty() { return .Err(bad) }
+    let attr_node = node.get("attr")
+    let attr: Option<str> = match attr_node {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    if attr is .None || (attr ?? "").is_empty() {
+        return .Err("rule ${rule_id} has a condition without a string attr")
+    }
+    let op_node = node.get("op")
+    let op_text: Option<str> = match op_node {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let op = parse_op(op_text ?? "")
+    if op is .None {
+        return .Err("rule ${rule_id} has a condition with an unknown op: ${op_text ?? ""}")
+    }
+    let value_node = node.get("value")
+    if value_node is .None {
+        if (op ?? Op.Eq) is .Exists {
+            return .Ok(cond_exists(attr ?? ""))
+        }
+        return .Err("rule ${rule_id} has a condition without a value")
+    }
+    let value = node_attr_value(
+        match value_node { .Some(v) => v, .None => node },
+        "condition value of rule ${rule_id}",
+    )
+    match value {
+        .Ok(v) => .Ok(Condition.new(attr ?? "", op ?? Op.Eq, v)),
+        .Err(m) => .Err(m),
+    }
+}
+
+fn parse_rule(node: std.json.DocNode) -> Result<Rule, str> {
+    if !node.is_object() {
+        return .Err("each rule must be an object")
+    }
+    let allowed = Vec.new<str>()
+    allowed.push("id")
+    allowed.push("effect")
+    allowed.push("roles")
+    allowed.push("actions")
+    allowed.push("resources")
+    allowed.push("conditions")
+    allowed.push("obligations")
+    let bad = unknown_key(node, allowed, "rule")
+    if !bad.is_empty() { return .Err(bad) }
+    let id_node = node.get("id")
+    let id: Option<str> = match id_node {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    if id is .None || (id ?? "").is_empty() {
+        return .Err("each rule needs a non-empty string id")
+    }
+    let rule_id = id ?? ""
+    let effect_node = node.get("effect")
+    let effect_text: Option<str> = match effect_node {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let rule = Rule.permit(rule_id)
+    if (effect_text ?? "") == "permit" {
+        rule.effect = Effect.Permit
+    } else if (effect_text ?? "") == "deny" {
+        rule.effect = Effect.Deny
+    } else {
+        return .Err("rule ${rule_id} has an unknown effect: ${effect_text ?? ""}")
+    }
+    for field in ["roles", "actions", "resources"] {
+        let selector_node = node.get(field)
+        if selector_node is .None {
+            return .Err("rule ${rule_id} needs a ${field} array")
+        }
+        let selectors = node_str_array(
+            match selector_node { .Some(v) => v, .None => node },
+            "${field} of rule ${rule_id}",
+        )
+        let values = match selectors {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if values.is_empty() {
+            return .Err("rule ${rule_id} has an empty ${field} array")
+        }
+        if field == "roles" { rule.roles = values.clone() }
+        if field == "actions" { rule.actions = values.clone() }
+        if field == "resources" { rule.resources = values }
+    }
+    let conditions_node = node.get("conditions")
+    if conditions_node is .Some(conditions) {
+        if !conditions.is_array() {
+            return .Err("conditions of rule ${rule_id} must be an array")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= conditions.len() { break }
+            let elem = conditions.at(i)
+            let parsed = parse_condition(
+                match elem { .Some(v) => v, .None => conditions },
+                rule_id,
+            )
+            match parsed {
+                .Ok(c) => rule.add_condition(c),
+                .Err(m) => return .Err(m),
+            }
+            i = i + 1
+        }
+    }
+    let obligations_node = node.get("obligations")
+    if obligations_node is .Some(obligations) {
+        if !obligations.is_array() {
+            return .Err("obligations of rule ${rule_id} must be an array")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= obligations.len() { break }
+            let elem = obligations.at(i)
+            let item = match elem { .Some(v) => v, .None => obligations }
+            if !item.is_object() {
+                return .Err("each obligation of rule ${rule_id} must be an object")
+            }
+            let obligation_allowed = Vec.new<str>()
+            obligation_allowed.push("kind")
+            obligation_allowed.push("detail")
+            let obligation_bad = unknown_key(item, obligation_allowed, "obligation of rule ${rule_id}")
+            if !obligation_bad.is_empty() { return .Err(obligation_bad) }
+            let kind_node = item.get("kind")
+            let kind: Option<str> = match kind_node {
+                .Some(v) => v.as_str(),
+                .None => .None,
+            }
+            if kind is .None || (kind ?? "").is_empty() {
+                return .Err("each obligation of rule ${rule_id} needs a non-empty string kind")
+            }
+            let detail_node = item.get("detail")
+            let detail: Option<str> = match detail_node {
+                .Some(v) => v.as_str(),
+                .None => .Some(""),
+            }
+            if detail is .None {
+                return .Err("obligation detail of rule ${rule_id} must be a string")
+            }
+            rule.add_obligation(Obligation.new(kind ?? "", detail ?? ""))
+            i = i + 1
+        }
+    }
+    .Ok(rule)
+}
+
+// Parse a policy document. Strict by design: unknown keys, wrong
+// types, unknown effects or operators, duplicate rule ids, and empty
+// selectors are all errors, never silent defaults. A policy that
+// loads is a policy that validates.
+//
+// {
+//   "name": "docs",
+//   "roles": { "admin": ["editor"], "editor": ["viewer"] },
+//   "rules": [
+//     { "id": "editor-read", "effect": "permit", "roles": ["editor"],
+//       "actions": ["doc:read"], "resources": ["docs/*"],
+//       "conditions": [{ "attr": "env.mfa", "op": "eq", "value": true }],
+//       "obligations": [{ "kind": "log", "detail": "access" }] }
+//   ]
+// }
+pub fn parse_policy_json(text: str) -> Result<Policy, str> {
+    if text.is_empty() { return .Err("policy json is empty") }
+    if text.len() > 1000000 { return .Err("policy json is too large") }
+    let parsed = (try std.json.Doc.parse(text)).ok()
+    if parsed is .None { return .Err("policy json is malformed") }
+    let doc = match parsed { .Some(v) => v, .None => return .Err("policy json is malformed") }
+    let root = doc.root()
+    if !root.is_object() { return .Err("policy json root must be an object") }
+    let allowed = Vec.new<str>()
+    allowed.push("name")
+    allowed.push("roles")
+    allowed.push("rules")
+    let bad = unknown_key(root, allowed, "policy")
+    if !bad.is_empty() { return .Err(bad) }
+    let name_node = root.get("name")
+    let name: Option<str> = match name_node {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    if name is .None || (name ?? "").is_empty() {
+        return .Err("policy needs a non-empty string name")
+    }
+    let policy = Policy.new(name ?? "")
+    let roles_node = root.get("roles")
+    if roles_node is .Some(roles) {
+        if !roles.is_object() {
+            return .Err("roles must be an object mapping a role to inherited roles")
+        }
+        for role in node_keys(roles) {
+            let parents_node = roles.get(role)
+            let parents = node_str_array(
+                match parents_node { .Some(v) => v, .None => roles },
+                "inherited roles of ${role}",
+            )
+            let values = match parents {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            for parent in values {
+                policy.inherit(role, parent)
+            }
+        }
+    }
+    let rules_node = root.get("rules")
+    if rules_node is .None { return .Err("policy needs a rules array") }
+    let rules = match rules_node { .Some(v) => v, .None => root }
+    if !rules.is_array() { return .Err("rules must be an array") }
+    let i: u64 = 0
+    loop {
+        if i >= rules.len() { break }
+        let elem = rules.at(i)
+        let parsed_rule = parse_rule(match elem { .Some(v) => v, .None => rules })
+        match parsed_rule {
+            .Ok(rule) => policy.add_rule(rule),
+            .Err(m) => return .Err(m),
+        }
+        i = i + 1
+    }
+    let problems = policy.validate()
+    if !problems.is_empty() {
+        return .Err(std.text.join(problems, "; "))
+    }
+    .Ok(policy)
+}

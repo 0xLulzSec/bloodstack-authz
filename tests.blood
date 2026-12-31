@@ -1,0 +1,460 @@
+namespace bloodstack_authz
+
+fn docs_policy() -> Policy {
+    let p = Policy.new("docs")
+    p.inherit("admin", "editor")
+    p.inherit("editor", "viewer")
+    let read = Rule.permit("viewer-read")
+    read.add_role("viewer")
+    read.add_action("doc:read")
+    read.add_resource("docs/*")
+    read.add_obligation(Obligation.new("log", "access"))
+    p.add_rule(read)
+    let write = Rule.permit("editor-write")
+    write.add_role("editor")
+    write.add_action("doc:write")
+    write.add_resource("docs/*")
+    write.add_condition(cond_eq_bool("env.mfa", true))
+    write.add_obligation(Obligation.new("log", "write"))
+    write.add_obligation(Obligation.new("notify", "owner"))
+    p.add_rule(write)
+    let frozen = Rule.deny("frozen")
+    frozen.add_role("*")
+    frozen.add_action("doc:write")
+    frozen.add_resource("docs/*")
+    frozen.add_condition(cond_eq_bool("resource.frozen", true))
+    frozen.add_obligation(Obligation.new("log", "denied-write"))
+    p.add_rule(frozen)
+    p
+}
+
+fn editor_request(action: str) -> Request {
+    let r = Request.new("ana", action, "docs/spec")
+    r.add_role("editor")
+    r.set_attr(attr_bool("env.mfa", true))
+    r.set_attr(attr_bool("resource.frozen", false))
+    r
+}
+
+test "permit through transitive role inheritance" {
+    let p = docs_policy()
+    let r = Request.new("bo", "doc:read", "docs/spec")
+    r.add_role("admin")
+    let d = p.evaluate(r)
+    assert d.is_permit()
+    assert d.matched_permits.contains("viewer-read")
+    assert d.effective_roles.contains("admin")
+    assert d.effective_roles.contains("editor")
+    assert d.effective_roles.contains("viewer")
+    assert d.obligations.len() == 1
+    assert d.obligations[0].kind == "log"
+}
+
+test "deny overrides a matched permit" {
+    let p = docs_policy()
+    let r = editor_request("doc:write")
+    r.set_attr(attr_bool("resource.frozen", true))
+    let d = p.evaluate(r)
+    assert d.is_deny()
+    assert d.matched_permits.contains("editor-write")
+    assert d.matched_denies.contains("frozen")
+    assert d.reason.contains("deny-overrides")
+    // Obligations come from the winning (deny) side only.
+    assert d.obligations.len() == 1
+    assert d.obligations[0].detail == "denied-write"
+}
+
+test "default deny when nothing matches" {
+    let p = docs_policy()
+    let r = Request.new("cy", "doc:delete", "docs/spec")
+    r.add_role("admin")
+    let d = p.evaluate(r)
+    assert d.is_deny()
+    assert d.matched_permits.is_empty()
+    assert d.matched_denies.is_empty()
+    assert d.obligations.is_empty()
+    assert d.reason.contains("default deny")
+    let empty = Policy.new("empty").evaluate(r)
+    assert empty.is_deny()
+    assert empty.trace.is_empty()
+}
+
+test "empty selector matches nothing" {
+    let p = Policy.new("bare")
+    let rule = Rule.permit("bare-permit")
+    p.add_rule(rule)
+    let r = Request.new("ana", "doc:read", "docs/spec")
+    r.add_role("viewer")
+    assert p.evaluate(r).is_deny()
+    assert !p.validate().is_empty()
+}
+
+test "pattern matching" {
+    assert pattern_match("*", "anything")
+    assert pattern_match("docs/*", "docs/a/b")
+    assert !pattern_match("docs/*", "billing/a")
+    assert pattern_match("doc:*", "doc:read")
+    assert !pattern_match("doc:*", "billing:read")
+    assert pattern_match("doc:read", "doc:read")
+    assert !pattern_match("doc:read", "doc:write")
+}
+
+fn condition_holds(c: Condition, attrs: Vec<Attr>) -> bool {
+    let p = Policy.new("cond")
+    let rule = Rule.permit("only")
+    rule.add_role("*")
+    rule.add_action("*")
+    rule.add_resource("*")
+    rule.add_condition(c)
+    p.add_rule(rule)
+    let r = Request.new("ana", "act", "res")
+    r.add_role("viewer")
+    for a in attrs { r.set_attr(a) }
+    p.evaluate(r).is_permit()
+}
+
+test "abac operators" {
+    let dept = Vec.new<Attr>()
+    dept.push(attr_str("subject.dept", "eng"))
+    assert condition_holds(cond_eq_str("subject.dept", "eng"), dept)
+    assert !condition_holds(cond_eq_str("subject.dept", "ops"), dept)
+    assert condition_holds(cond_ne_str("subject.dept", "ops"), dept)
+    assert !condition_holds(cond_ne_str("subject.dept", "eng"), dept)
+    let depts = Vec.new<str>()
+    depts.push("eng")
+    depts.push("ops")
+    assert condition_holds(cond_in("subject.dept", depts), dept)
+    assert condition_holds(cond_prefix("subject.dept", "en"), dept)
+    assert condition_holds(cond_contains("subject.dept", "ng"), dept)
+    assert condition_holds(cond_exists("subject.dept"), dept)
+
+    let groups = Vec.new<Attr>()
+    let names = Vec.new<str>()
+    names.push("oncall")
+    names.push("release")
+    groups.push(attr_set("subject.groups", names))
+    assert condition_holds(cond_contains("subject.groups", "oncall"), groups)
+    assert !condition_holds(cond_contains("subject.groups", "audit"), groups)
+
+    let hour = Vec.new<Attr>()
+    hour.push(attr_int("env.hour", 10))
+    assert condition_holds(cond_gt("env.hour", 9), hour)
+    assert condition_holds(cond_gte("env.hour", 10), hour)
+    assert condition_holds(cond_lt("env.hour", 11), hour)
+    assert condition_holds(cond_lte("env.hour", 10), hour)
+    assert !condition_holds(cond_gt("env.hour", 10), hour)
+    assert condition_holds(cond_eq_int("env.hour", 10), hour)
+}
+
+test "absent attribute and type mismatch never hold" {
+    let none = Vec.new<Attr>()
+    assert !condition_holds(cond_eq_str("subject.dept", "eng"), none)
+    // Absence is not evidence: ne and exists are false too.
+    assert !condition_holds(cond_ne_str("subject.dept", "eng"), none)
+    assert !condition_holds(cond_exists("subject.dept"), none)
+    let dept = Vec.new<Attr>()
+    dept.push(attr_str("subject.dept", "eng"))
+    assert !condition_holds(cond_gt("subject.dept", 3), dept)
+    assert !condition_holds(cond_eq_int("subject.dept", 3), dept)
+    assert !condition_holds(cond_eq_bool("subject.dept", true), dept)
+}
+
+test "all conditions must hold" {
+    let p = docs_policy()
+    let r = editor_request("doc:write")
+    r.set_attr(attr_bool("env.mfa", false))
+    let d = p.evaluate(r)
+    assert d.is_deny()
+    assert d.matched_permits.is_empty()
+    assert d.trace[1].detail.contains("env.mfa")
+}
+
+test "obligations deduplicate across winning rules" {
+    let p = Policy.new("dedup")
+    let a = Rule.permit("a")
+    a.add_role("viewer")
+    a.add_action("doc:read")
+    a.add_resource("*")
+    a.add_obligation(Obligation.new("log", "access"))
+    p.add_rule(a)
+    let b = Rule.permit("b")
+    b.add_role("viewer")
+    b.add_action("doc:read")
+    b.add_resource("*")
+    b.add_obligation(Obligation.new("log", "access"))
+    b.add_obligation(Obligation.new("redact", "email"))
+    p.add_rule(b)
+    let r = Request.new("ana", "doc:read", "docs/spec")
+    r.add_role("viewer")
+    let d = p.evaluate(r)
+    assert d.is_permit()
+    assert d.obligations.len() == 2
+}
+
+test "explain carries verdict reason obligations and trace" {
+    let p = docs_policy()
+    let r = editor_request("doc:write")
+    r.set_attr(attr_bool("resource.frozen", true))
+    let d = p.evaluate(r)
+    let text = d.explain()
+    assert text.contains("decision: deny")
+    assert text.contains("policy: docs")
+    assert text.contains("effective roles: [editor, viewer]")
+    assert text.contains("matched permit rules: editor-write")
+    assert text.contains("matched deny rules: frozen")
+    assert text.contains("obligations: log:denied-write")
+    assert text.contains("[deny] frozen: applicable - matched")
+    assert text.contains("action selector [doc:read] does not match doc:write")
+    assert d.trace.len() == 3
+}
+
+test "role cycle closure terminates and validate flags it" {
+    let p = Policy.new("cycle")
+    p.inherit("a", "b")
+    p.inherit("b", "a")
+    let roles = Vec.new<str>()
+    roles.push("a")
+    let effective = p.effective_roles(roles)
+    assert effective.len() == 2
+    let problems = p.validate()
+    let flagged = false
+    for problem in problems {
+        if problem.contains("cycle") { flagged = true }
+    }
+    assert flagged
+}
+
+test "validate reports structural problems" {
+    let p = Policy.new("")
+    let a = Rule.permit("dup")
+    a.add_role("viewer")
+    p.add_rule(a)
+    let b = Rule.deny("dup")
+    b.add_role("viewer")
+    b.add_action("doc:read")
+    b.add_resource("*")
+    b.add_obligation(Obligation.new("", "x"))
+    p.add_rule(b)
+    p.inherit("solo", "solo")
+    let problems = p.validate()
+    assert problems.len() >= 5
+    assert docs_policy().validate().is_empty()
+}
+
+test "set_attr replaces the earlier value" {
+    let r = Request.new("ana", "doc:read", "docs/spec")
+    r.set_attr(attr_str("subject.dept", "ops"))
+    r.set_attr(attr_str("subject.dept", "eng"))
+    assert r.attrs.len() == 1
+    let value = r.get_attr("subject.dept")
+    assert value_text(value ?? AttrValue.Bool { v: false }) == "eng"
+}
+
+test "json policy parses and evaluates" {
+    let text = "{\"name\":\"docs\",\"roles\":{\"editor\":[\"viewer\"]},\"rules\":[{\"id\":\"viewer-read\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"subject.dept\",\"op\":\"in\",\"value\":[\"eng\",\"ops\"]},{\"attr\":\"env.hour\",\"op\":\"gte\",\"value\":8},{\"attr\":\"env.mfa\",\"op\":\"exists\"}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"access\"}]}]}"
+    let parsed = parse_policy_json(text)
+    assert parsed is .Ok(_)
+    let p = match parsed { .Ok(v) => v, .Err(_) => Policy.new("empty") }
+    let r = Request.new("ana", "doc:read", "docs/spec")
+    r.add_role("editor")
+    r.set_attr(attr_str("subject.dept", "eng"))
+    r.set_attr(attr_int("env.hour", 10))
+    r.set_attr(attr_bool("env.mfa", true))
+    let d = p.evaluate(r)
+    assert d.is_permit()
+    assert d.obligations.len() == 1
+}
+
+test "json round trip preserves decisions" {
+    let p = docs_policy()
+    let reparsed = parse_policy_json(policy_to_json(p))
+    assert reparsed is .Ok(_)
+    let q = match reparsed { .Ok(v) => v, .Err(_) => Policy.new("empty") }
+    assert q.name == "docs"
+    assert q.rules.len() == 3
+    let frozen = editor_request("doc:write")
+    frozen.set_attr(attr_bool("resource.frozen", true))
+    assert q.evaluate(frozen).is_deny()
+    assert q.evaluate(editor_request("doc:write")).is_permit()
+    assert q.evaluate(editor_request("doc:read")).is_permit()
+}
+
+test "json escaping round trips" {
+    let p = Policy.new("quo\"te\\back")
+    let rule = Rule.permit("r\"1")
+    rule.add_role("viewer")
+    rule.add_action("doc:read")
+    rule.add_resource("*")
+    rule.add_condition(cond_eq_str("subject.note", "line\nbreak \"quoted\""))
+    p.add_rule(rule)
+    let reparsed = parse_policy_json(policy_to_json(p))
+    assert reparsed is .Ok(_)
+    let q = match reparsed { .Ok(v) => v, .Err(_) => Policy.new("empty") }
+    assert q.name == "quo\"te\\back"
+    let r = Request.new("ana", "doc:read", "docs/spec")
+    r.add_role("viewer")
+    r.set_attr(attr_str("subject.note", "line\nbreak \"quoted\""))
+    assert q.evaluate(r).is_permit()
+}
+
+test "json parsing is strict" {
+    assert parse_policy_json("") is .Err(_)
+    assert parse_policy_json("{") is .Err(_)
+    assert parse_policy_json("[]") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\"}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"rules\":[],\"extra\":1}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"allow\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[],\"actions\":[\"r\"],\"resources\":[\"*\"]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"],\"conditions\":[{\"attr\":\"env.hour\",\"op\":\"between\",\"value\":3}]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"],\"conditions\":[{\"attr\":\"env.hour\",\"op\":\"gt\",\"value\":1.5}]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"]},{\"id\":\"a\",\"effect\":\"deny\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"roles\":{\"a\":[\"a\"]},\"rules\":[]}") is .Err(_)
+}
+
+// ---------- property tests ----------
+//
+// Deterministic generated policies and requests. The generator mixes
+// effects, selectors, and conditions from small pools so applicable
+// permit/deny collisions happen often; every seed checks the
+// combining invariants directly.
+
+fn gen_rule(seed: u64, j: u64) -> Rule {
+    let roles = ["viewer", "editor", "admin", "*"]
+    let actions = ["doc:read", "doc:write", "doc:*", "*"]
+    let resources = ["docs/*", "docs/spec", "*", "billing/*"]
+    let id = "rule-${j}"
+    let rule = if (seed + j * 7) % 3 == 0 { Rule.deny(id) } else { Rule.permit(id) }
+    rule.add_role(roles[(seed + j * 3) % 4])
+    rule.add_action(actions[(seed / 2 + j * 5) % 4])
+    rule.add_resource(resources[(seed / 3 + j * 7) % 4])
+    if (seed + j) % 4 == 0 {
+        rule.add_condition(cond_eq_bool("env.mfa", (seed + j) % 8 < 4))
+    }
+    if (seed + j) % 4 == 1 {
+        rule.add_condition(cond_gte("env.hour", ((seed + j * 3) % 24).to_i64()))
+    }
+    if (seed + j) % 4 == 2 {
+        rule.add_condition(cond_eq_str("subject.dept", if (seed + j) % 8 < 4 { "eng" } else { "ops" }))
+    }
+    rule.add_obligation(Obligation.new("log", id))
+    rule
+}
+
+fn gen_policy(seed: u64, reversed: bool) -> Policy {
+    let p = Policy.new("gen")
+    p.inherit("admin", "editor")
+    p.inherit("editor", "viewer")
+    let count = seed % 5
+    let rules = Vec.new<Rule>()
+    let j: u64 = 0
+    loop {
+        if j >= count { break }
+        rules.push(gen_rule(seed, j))
+        j = j + 1
+    }
+    if reversed {
+        let k = count
+        loop {
+            if k == 0 { break }
+            k = k - 1
+            p.add_rule(rules[k])
+        }
+    } else {
+        for rule in rules { p.add_rule(rule) }
+    }
+    p
+}
+
+fn gen_request(seed: u64) -> Request {
+    let roles = ["viewer", "editor", "admin", "guest"]
+    let actions = ["doc:read", "doc:write", "billing:read"]
+    let resources = ["docs/spec", "docs/other", "billing/invoice"]
+    let r = Request.new("subject-${seed}", actions[(seed / 3) % 3], resources[(seed / 5) % 3])
+    r.add_role(roles[seed % 4])
+    r.set_attr(attr_bool("env.mfa", seed % 2 == 0))
+    r.set_attr(attr_int("env.hour", (seed % 24).to_i64()))
+    r.set_attr(attr_str("subject.dept", if seed % 3 == 0 { "eng" } else { "ops" }))
+    r
+}
+
+test "property: deny wins and no permit without a rule" {
+    let seed: u64 = 0
+    loop {
+        if seed >= 600 { break }
+        let d = gen_policy(seed, false).evaluate(gen_request(seed))
+        // Deny wins: any matched deny forces Deny.
+        if !d.matched_denies.is_empty() {
+            assert d.is_deny()
+        }
+        // No permit without a rule, and never beside a matched deny.
+        if d.is_permit() {
+            assert !d.matched_permits.is_empty()
+            assert d.matched_denies.is_empty()
+        }
+        // Nothing matched means default deny with no obligations.
+        if d.matched_permits.is_empty() && d.matched_denies.is_empty() {
+            assert d.is_deny()
+            assert d.obligations.is_empty()
+        }
+        // Obligations name winning rules only (detail is the rule id).
+        for o in d.obligations {
+            if d.is_permit() {
+                assert d.matched_permits.contains(o.detail)
+            } else {
+                assert d.matched_denies.contains(o.detail)
+            }
+        }
+        seed = seed + 1
+    }
+}
+
+test "property: rule order never changes the effect" {
+    let seed: u64 = 0
+    loop {
+        if seed >= 600 { break }
+        let request = gen_request(seed)
+        let forward = gen_policy(seed, false).evaluate(request)
+        let backward = gen_policy(seed, true).evaluate(request)
+        assert effect_name(forward.effect) == effect_name(backward.effect)
+        assert forward.matched_permits.len() == backward.matched_permits.len()
+        assert forward.matched_denies.len() == backward.matched_denies.len()
+        seed = seed + 1
+    }
+}
+
+test "property: adding a deny rule never creates a permit" {
+    let seed: u64 = 0
+    loop {
+        if seed >= 600 { break }
+        let request = gen_request(seed)
+        let before = gen_policy(seed, false).evaluate(request)
+        let p = gen_policy(seed, false)
+        let guard = Rule.deny("guard")
+        guard.add_role("*")
+        guard.add_action("*")
+        guard.add_resource("*")
+        p.add_rule(guard)
+        let after = p.evaluate(request)
+        // A universally applicable deny always decides, and a Deny
+        // from before can never flip to Permit by adding a deny.
+        assert after.is_deny()
+        assert after.matched_denies.contains("guard")
+        if before.is_deny() { assert after.is_deny() }
+        seed = seed + 1
+    }
+}
+
+test "property: generated policies round trip through json" {
+    let seed: u64 = 0
+    loop {
+        if seed >= 120 { break }
+        let p = gen_policy(seed, false)
+        let reparsed = parse_policy_json(policy_to_json(p))
+        assert reparsed is .Ok(_)
+        let q = match reparsed { .Ok(v) => v, .Err(_) => Policy.new("empty") }
+        let request = gen_request(seed)
+        assert effect_name(p.evaluate(request).effect) == effect_name(q.evaluate(request).effect)
+        seed = seed + 1
+    }
+}

@@ -1,0 +1,26 @@
+namespace bloodstack_authz
+
+// Runnable example: a document policy loaded from JSON, evaluated for
+// an editor with MFA, then for the same editor once the document is
+// frozen. The deny rule wins in the second case, and both decisions
+// print their full explanation and trace.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = "{\"name\":\"docs\",\"roles\":{\"admin\":[\"editor\"],\"editor\":[\"viewer\"]},\"rules\":[{\"id\":\"viewer-read\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"obligations\":[{\"kind\":\"log\",\"detail\":\"access\"}]},{\"id\":\"editor-write\",\"effect\":\"permit\",\"roles\":[\"editor\"],\"actions\":[\"doc:write\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.mfa\",\"op\":\"eq\",\"value\":true}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"write\"},{\"kind\":\"notify\",\"detail\":\"owner\"}]},{\"id\":\"frozen\",\"effect\":\"deny\",\"roles\":[\"*\"],\"actions\":[\"doc:write\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"resource.frozen\",\"op\":\"eq\",\"value\":true}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"denied-write\"}]}]}"
+    let parsed = parse_policy_json(text)
+    if parsed is .Err(msg) {
+        std.sys.Stdio.write_out("policy error: ${msg}\n")?
+        return
+    }
+    let policy = match parsed { .Ok(p) => p, .Err(_) => Policy.new("empty") }
+
+    let request = Request.new("ana", "doc:write", "docs/spec")
+    request.add_role("editor")
+    request.set_attr(attr_bool("env.mfa", true))
+    request.set_attr(attr_bool("resource.frozen", false))
+    std.sys.Stdio.write_out(policy.evaluate(request).explain())?
+    std.sys.Stdio.write_out("\n")?
+
+    request.set_attr(attr_bool("resource.frozen", true))
+    std.sys.Stdio.write_out(policy.evaluate(request).explain())?
+}

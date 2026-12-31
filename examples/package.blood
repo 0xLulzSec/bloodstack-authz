@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_authz; not part of the library.
+Package {
+    name: "bloodstack_authz_example"
+    version: "0.1.0"
+    entry: "bloodstack_authz.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "bloodstack_authz", source: .Path { path: ".." }, caps: [] }
+    ]
+}
