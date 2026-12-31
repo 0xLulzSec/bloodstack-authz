@@ -1,7 +1,50 @@
 namespace bloodstack_authz
 
-fn docs_policy() -> Policy {
-    let p = Policy.new("docs")
+priv fn must_subject(
+    move result: Result<AuthenticatedSubject, str>,
+) -> AuthenticatedSubject {
+    match result {
+        .Ok(v) => v,
+        .Err(_) => AuthenticatedSubject {
+            subject_id: "invalid",
+            tenant: "tenant-a",
+            role_names: Vec.new<str>(),
+            subject_attrs: Vec.new<Attr>(),
+        },
+    }
+}
+
+priv fn must_resource(move result: Result<ResourceSnapshot, str>) -> ResourceSnapshot {
+    match result {
+        .Ok(v) => v,
+        .Err(_) => ResourceSnapshot {
+            tenant: "tenant-a",
+            resource_id: "docs/spec",
+            resource_attrs: Vec.new<Attr>(),
+        },
+    }
+}
+
+priv fn one_role(role: str) -> Vec<str> {
+    let roles = Vec.new<str>()
+    roles.push(role.clone())
+    roles
+}
+
+priv fn make_request(
+    subject: str,
+    tenant: str,
+    role: str,
+    action: str,
+    resource: str,
+) -> Request {
+    let principal = must_subject(AuthenticatedSubject.new(subject, tenant, one_role(role)))
+    let snapshot = must_resource(ResourceSnapshot.new(tenant, resource))
+    Request.new(principal, action, snapshot, ServerContext.new())
+}
+
+priv fn docs_policy() -> Policy {
+    let p = Policy.new("docs", "tenant-a")
     p.inherit("admin", "editor")
     p.inherit("editor", "viewer")
     let read = Rule.permit("viewer-read")
@@ -28,18 +71,23 @@ fn docs_policy() -> Policy {
     p
 }
 
-fn editor_request(action: str) -> Request {
-    let r = Request.new("ana", action, "docs/spec")
-    r.add_role("editor")
-    r.set_attr(attr_bool("env.mfa", true))
-    r.set_attr(attr_bool("resource.frozen", false))
-    r
+priv fn editor_request_with(action: str, mfa: bool, frozen: bool) -> Request {
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("editor")))
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    assert snapshot.set_attr(attr_bool("resource.frozen", frozen)).is_empty()
+    let context = ServerContext.new()
+    assert context.set_attr(attr_bool("env.mfa", mfa)).is_empty()
+    Request.new(principal, action, snapshot, context)
+}
+
+priv fn editor_request(action: str) -> Request {
+    editor_request_with(action, true, false)
 }
 
 test "permit through transitive role inheritance" {
     let p = docs_policy()
-    let r = Request.new("bo", "doc:read", "docs/spec")
-    r.add_role("admin")
+    let r = make_request("bo", "tenant-a", "admin", "doc:read", "docs/spec")
     let d = p.evaluate(r)
     assert d.is_permit()
     assert d.matched_permits.contains("viewer-read")
@@ -52,8 +100,7 @@ test "permit through transitive role inheritance" {
 
 test "deny overrides a matched permit" {
     let p = docs_policy()
-    let r = editor_request("doc:write")
-    r.set_attr(attr_bool("resource.frozen", true))
+    let r = editor_request_with("doc:write", true, true)
     let d = p.evaluate(r)
     assert d.is_deny()
     assert d.matched_permits.contains("editor-write")
@@ -66,25 +113,23 @@ test "deny overrides a matched permit" {
 
 test "default deny when nothing matches" {
     let p = docs_policy()
-    let r = Request.new("cy", "doc:delete", "docs/spec")
-    r.add_role("admin")
+    let r = make_request("cy", "tenant-a", "admin", "doc:delete", "docs/spec")
     let d = p.evaluate(r)
     assert d.is_deny()
     assert d.matched_permits.is_empty()
     assert d.matched_denies.is_empty()
     assert d.obligations.is_empty()
     assert d.reason.contains("default deny")
-    let empty = Policy.new("empty").evaluate(r)
+    let empty = Policy.new("empty", "tenant-a").evaluate(r)
     assert empty.is_deny()
     assert empty.trace.is_empty()
 }
 
 test "empty selector matches nothing" {
-    let p = Policy.new("bare")
+    let p = Policy.new("bare", "tenant-a")
     let rule = Rule.permit("bare-permit")
     p.add_rule(rule)
-    let r = Request.new("ana", "doc:read", "docs/spec")
-    r.add_role("viewer")
+    let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
     assert p.evaluate(r).is_deny()
     assert !p.validate().is_empty()
 }
@@ -99,18 +144,31 @@ test "pattern matching" {
     assert !pattern_match("doc:read", "doc:write")
 }
 
-fn condition_holds(c: Condition, attrs: Vec<Attr>) -> bool {
-    let p = Policy.new("cond")
+priv fn condition_holds(c: Condition, attrs: Vec<Attr>) -> bool {
+    let p = Policy.new("cond", "tenant-a")
     let rule = Rule.permit("only")
     rule.add_role("*")
     rule.add_action("*")
     rule.add_resource("*")
     rule.add_condition(c)
     p.add_rule(rule)
-    let r = Request.new("ana", "act", "res")
-    r.add_role("viewer")
-    for a in attrs { r.set_attr(a) }
-    p.evaluate(r).is_permit()
+    // Attributes are routed to the builder that owns their
+    // namespace, exactly as production callers must.
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "res"))
+    let context = ServerContext.new()
+    for a in attrs {
+        let problem = if a.key.starts_with("subject.") {
+            principal.set_attr(a)
+        } else if a.key.starts_with("env.") {
+            context.set_attr(a)
+        } else {
+            snapshot.set_attr(a)
+        }
+        assert problem.is_empty()
+    }
+    p.evaluate(Request.new(principal, "act", snapshot, context)).is_permit()
 }
 
 test "abac operators" {
@@ -161,8 +219,7 @@ test "absent attribute and type mismatch never hold" {
 
 test "all conditions must hold" {
     let p = docs_policy()
-    let r = editor_request("doc:write")
-    r.set_attr(attr_bool("env.mfa", false))
+    let r = editor_request_with("doc:write", false, false)
     let d = p.evaluate(r)
     assert d.is_deny()
     assert d.matched_permits.is_empty()
@@ -170,7 +227,7 @@ test "all conditions must hold" {
 }
 
 test "obligations deduplicate across winning rules" {
-    let p = Policy.new("dedup")
+    let p = Policy.new("dedup", "tenant-a")
     let a = Rule.permit("a")
     a.add_role("viewer")
     a.add_action("doc:read")
@@ -184,8 +241,7 @@ test "obligations deduplicate across winning rules" {
     b.add_obligation(Obligation.new("log", "access"))
     b.add_obligation(Obligation.new("redact", "email"))
     p.add_rule(b)
-    let r = Request.new("ana", "doc:read", "docs/spec")
-    r.add_role("viewer")
+    let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
     let d = p.evaluate(r)
     assert d.is_permit()
     assert d.obligations.len() == 2
@@ -193,12 +249,14 @@ test "obligations deduplicate across winning rules" {
 
 test "explain carries verdict reason obligations and trace" {
     let p = docs_policy()
-    let r = editor_request("doc:write")
-    r.set_attr(attr_bool("resource.frozen", true))
+    let r = editor_request_with("doc:write", true, true)
     let d = p.evaluate(r)
     let text = d.explain()
     assert text.contains("decision: deny")
     assert text.contains("policy: docs")
+    assert text.contains("tenant: tenant-a policy tenant: tenant-a")
+    assert d.tenant_id == "tenant-a"
+    assert d.policy_tenant_id == "tenant-a"
     assert text.contains("effective roles: [editor, viewer]")
     assert text.contains("matched permit rules: editor-write")
     assert text.contains("matched deny rules: frozen")
@@ -209,7 +267,7 @@ test "explain carries verdict reason obligations and trace" {
 }
 
 test "role cycle closure terminates and validate flags it" {
-    let p = Policy.new("cycle")
+    let p = Policy.new("cycle", "tenant-a")
     p.inherit("a", "b")
     p.inherit("b", "a")
     let roles = Vec.new<str>()
@@ -225,7 +283,7 @@ test "role cycle closure terminates and validate flags it" {
 }
 
 test "validate reports structural problems" {
-    let p = Policy.new("")
+    let p = Policy.new("", "")
     let a = Rule.permit("dup")
     a.add_role("viewer")
     p.add_rule(a)
@@ -241,25 +299,34 @@ test "validate reports structural problems" {
     assert docs_policy().validate().is_empty()
 }
 
-test "set_attr replaces the earlier value" {
-    let r = Request.new("ana", "doc:read", "docs/spec")
-    r.set_attr(attr_str("subject.dept", "ops"))
-    r.set_attr(attr_str("subject.dept", "eng"))
-    assert r.attrs.len() == 1
+test "set_attr replaces the earlier value from the same source" {
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    assert principal.set_attr(attr_str("subject.dept", "ops")).is_empty()
+    assert principal.set_attr(attr_str("subject.dept", "eng")).is_empty()
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    let r = Request.new(principal, "doc:read", snapshot, ServerContext.new())
     let value = r.get_attr("subject.dept")
     assert value_text(value ?? AttrValue.Bool { v: false }) == "eng"
+    // Reserved keys are injected by the engine from trusted values.
+    assert value_text(r.get_attr("subject.id") ?? AttrValue.Bool { v: false }) == "ana"
+    assert value_text(r.get_attr("subject.tenant") ?? AttrValue.Bool { v: false }) == "tenant-a"
+    assert value_text(r.get_attr("resource.tenant") ?? AttrValue.Bool { v: false }) == "tenant-a"
 }
 
 test "json policy parses and evaluates" {
-    let text = "{\"name\":\"docs\",\"roles\":{\"editor\":[\"viewer\"]},\"rules\":[{\"id\":\"viewer-read\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"subject.dept\",\"op\":\"in\",\"value\":[\"eng\",\"ops\"]},{\"attr\":\"env.hour\",\"op\":\"gte\",\"value\":8},{\"attr\":\"env.mfa\",\"op\":\"exists\"}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"access\"}]}]}"
+    let text = "{\"name\":\"docs\",\"tenant_id\":\"tenant-a\",\"roles\":{\"editor\":[\"viewer\"]},\"rules\":[{\"id\":\"viewer-read\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"subject.dept\",\"op\":\"in\",\"value\":[\"eng\",\"ops\"]},{\"attr\":\"env.hour\",\"op\":\"gte\",\"value\":8},{\"attr\":\"env.mfa\",\"op\":\"exists\"}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"access\"}]}]}"
     let parsed = parse_policy_json(text)
     assert parsed is .Ok(_)
-    let p = match parsed { .Ok(v) => v, .Err(_) => Policy.new("empty") }
-    let r = Request.new("ana", "doc:read", "docs/spec")
-    r.add_role("editor")
-    r.set_attr(attr_str("subject.dept", "eng"))
-    r.set_attr(attr_int("env.hour", 10))
-    r.set_attr(attr_bool("env.mfa", true))
+    let p = match parsed { .Ok(v) => v, .Err(_) => Policy.new("empty", "tenant-a") }
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("editor")))
+    assert principal.set_attr(attr_str("subject.dept", "eng")).is_empty()
+    let context = ServerContext.new()
+    assert context.set_attr(attr_int("env.hour", 10)).is_empty()
+    assert context.set_attr(attr_bool("env.mfa", true)).is_empty()
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    let r = Request.new(principal, "doc:read", snapshot, context)
     let d = p.evaluate(r)
     assert d.is_permit()
     assert d.obligations.len() == 1
@@ -269,18 +336,18 @@ test "json round trip preserves decisions" {
     let p = docs_policy()
     let reparsed = parse_policy_json(policy_to_json(p))
     assert reparsed is .Ok(_)
-    let q = match reparsed { .Ok(v) => v, .Err(_) => Policy.new("empty") }
+    let q = match reparsed { .Ok(v) => v, .Err(_) => Policy.new("empty", "tenant-a") }
     assert q.name == "docs"
+    assert q.tenant_id() == "tenant-a"
     assert q.rules.len() == 3
-    let frozen = editor_request("doc:write")
-    frozen.set_attr(attr_bool("resource.frozen", true))
+    let frozen = editor_request_with("doc:write", true, true)
     assert q.evaluate(frozen).is_deny()
     assert q.evaluate(editor_request("doc:write")).is_permit()
     assert q.evaluate(editor_request("doc:read")).is_permit()
 }
 
 test "json escaping round trips" {
-    let p = Policy.new("quo\"te\\back")
+    let p = Policy.new("quo\"te\\back", "tenant-a")
     let rule = Rule.permit("r\"1")
     rule.add_role("viewer")
     rule.add_action("doc:read")
@@ -289,11 +356,14 @@ test "json escaping round trips" {
     p.add_rule(rule)
     let reparsed = parse_policy_json(policy_to_json(p))
     assert reparsed is .Ok(_)
-    let q = match reparsed { .Ok(v) => v, .Err(_) => Policy.new("empty") }
+    let q = match reparsed { .Ok(v) => v, .Err(_) => Policy.new("empty", "tenant-a") }
     assert q.name == "quo\"te\\back"
-    let r = Request.new("ana", "doc:read", "docs/spec")
-    r.add_role("viewer")
-    r.set_attr(attr_str("subject.note", "line\nbreak \"quoted\""))
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    assert principal.set_attr(
+        attr_str("subject.note", "line\nbreak \"quoted\"")).is_empty()
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    let r = Request.new(principal, "doc:read", snapshot, ServerContext.new())
     assert q.evaluate(r).is_permit()
 }
 
@@ -301,15 +371,291 @@ test "json parsing is strict" {
     assert parse_policy_json("") is .Err(_)
     assert parse_policy_json("{") is .Err(_)
     assert parse_policy_json("[]") is .Err(_)
-    assert parse_policy_json("{\"name\":\"x\"}") is .Err(_)
-    assert parse_policy_json("{\"name\":\"x\",\"rules\":[],\"extra\":1}") is .Err(_)
-    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"allow\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"]}]}") is .Err(_)
-    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[],\"actions\":[\"r\"],\"resources\":[\"*\"]}]}") is .Err(_)
-    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"]}]}") is .Err(_)
-    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"],\"conditions\":[{\"attr\":\"env.hour\",\"op\":\"between\",\"value\":3}]}]}") is .Err(_)
-    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"],\"conditions\":[{\"attr\":\"env.hour\",\"op\":\"gt\",\"value\":1.5}]}]}") is .Err(_)
-    assert parse_policy_json("{\"name\":\"x\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"]},{\"id\":\"a\",\"effect\":\"deny\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"]}]}") is .Err(_)
-    assert parse_policy_json("{\"name\":\"x\",\"roles\":{\"a\":[\"a\"]},\"rules\":[]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\"}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[],\"extra\":1}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"a\",\"effect\":\"allow\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[],\"actions\":[\"r\"],\"resources\":[\"*\"]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"],\"conditions\":[{\"attr\":\"env.hour\",\"op\":\"between\",\"value\":3}]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"],\"conditions\":[{\"attr\":\"env.hour\",\"op\":\"gt\",\"value\":1.5}]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"]},{\"id\":\"a\",\"effect\":\"deny\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"]}]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{\"a\":[\"a\"]},\"rules\":[]}") is .Err(_)
+}
+
+// ---------- tenant isolation ----------
+
+test "tenant crossing: same role name in another tenant permits nothing" {
+    let p = docs_policy()
+    // Tenant B's admin, against tenant A's policy and resource.
+    let foreign = make_request("mallory", "tenant-b", "admin", "doc:read", "docs/spec")
+    let d = p.evaluate(foreign)
+    assert d.is_deny()
+    assert d.reason.contains("tenant mismatch")
+    assert d.matched_permits.is_empty()
+    assert d.obligations.is_empty()
+    // No trace or effective roles leak across the tenant boundary.
+    assert d.trace.is_empty()
+    assert d.effective_roles.is_empty()
+    assert d.tenant_id == "tenant-b"
+    assert d.policy_tenant_id == "tenant-a"
+    // The same subject in its own tenant, under its own policy,
+    // is permitted: isolation, not blanket denial.
+    let own = Policy.new("docs", "tenant-b")
+    own.inherit("admin", "editor")
+    own.inherit("editor", "viewer")
+    let read = Rule.permit("viewer-read")
+    read.add_role("viewer")
+    read.add_action("doc:read")
+    read.add_resource("docs/*")
+    own.add_rule(read)
+    assert own.evaluate(foreign).is_permit()
+}
+
+test "tenant crossing: foreign resource under own policy is denied" {
+    let p = docs_policy()
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("admin")))
+    // Resource record owned by tenant B, however the caller got it.
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-b", "docs/spec"))
+    let r = Request.new(principal, "doc:read", snapshot, ServerContext.new())
+    let d = p.evaluate(r)
+    assert d.is_deny()
+    assert d.reason.contains("tenant mismatch")
+    assert d.trace.is_empty()
+}
+
+test "tenant ids are validated everywhere" {
+    assert valid_tenant_id("tenant-a")
+    assert valid_tenant_id("acme.eu_1")
+    assert !valid_tenant_id("")
+    assert !valid_tenant_id("tenant a")
+    assert !valid_tenant_id("tenant/a")
+    assert !valid_tenant_id("../tenant-a")
+    assert !valid_tenant_id("*")
+    assert !valid_tenant_id("-tenant")
+    assert !valid_tenant_id("Tenant-A")
+    assert AuthenticatedSubject.new("ana", "", one_role("viewer")) is .Err(_)
+    assert AuthenticatedSubject.new("ana", "tenant/a", one_role("viewer")) is .Err(_)
+    assert ResourceSnapshot.new("", "docs/spec") is .Err(_)
+    // A policy with a bad tenant validates dirty and permits nothing.
+    let p = Policy.new("docs", "")
+    let read = Rule.permit("viewer-read")
+    read.add_role("*")
+    read.add_action("*")
+    read.add_resource("*")
+    p.add_rule(read)
+    assert !p.validate().is_empty()
+    let r = make_request("ana", "tenant-a", "admin", "doc:read", "docs/spec")
+    let d = p.evaluate(r)
+    assert d.is_deny()
+    assert d.reason.contains("invalid policy")
+}
+
+test "reserved tenant attributes come from the engine, not the caller" {
+    let p = Policy.new("tenant-cond", "tenant-a")
+    let rule = Rule.permit("own-tenant-only")
+    rule.add_role("viewer")
+    rule.add_action("doc:read")
+    rule.add_resource("docs/*")
+    rule.add_condition(cond_eq_str("subject.tenant", "tenant-a"))
+    rule.add_condition(cond_eq_str("resource.tenant", "tenant-a"))
+    p.add_rule(rule)
+    let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
+    assert p.evaluate(r).is_permit()
+    // No builder can set a reserved key.
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("viewer")))
+    assert !principal.set_attr(attr_str("subject.tenant", "tenant-b")).is_empty()
+    assert !principal.set_attr(attr_str("subject.id", "mallory")).is_empty()
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    assert !snapshot.set_attr(attr_str("resource.tenant", "tenant-b")).is_empty()
+    assert !snapshot.set_attr(attr_str("resource.id", "docs/other")).is_empty()
+}
+
+// ---------- provenance ----------
+
+test "provenance: each builder rejects other namespaces" {
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("editor")))
+    // The classic merge-JSON attack: user input claiming MFA or
+    // resource ownership has no builder that accepts it.
+    assert !principal.set_attr(attr_bool("env.mfa", true)).is_empty()
+    assert !principal.set_attr(attr_str("resource.owner", "ana")).is_empty()
+    assert !principal.set_attr(attr_str("user.mfa", "true")).is_empty()
+    assert !principal.set_attr(attr_str("dept", "eng")).is_empty()
+    assert principal.set_attr(attr_str("subject.dept", "eng")).is_empty()
+    let context = ServerContext.new()
+    assert !context.set_attr(attr_str("subject.dept", "eng")).is_empty()
+    assert !context.set_attr(attr_bool("resource.frozen", false)).is_empty()
+    assert context.set_attr(attr_bool("env.mfa", true)).is_empty()
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    assert !snapshot.set_attr(attr_bool("env.mfa", true)).is_empty()
+    assert !snapshot.set_attr(attr_str("subject.dept", "eng")).is_empty()
+    assert snapshot.set_attr(attr_str("resource.owner", "ana")).is_empty()
+}
+
+test "provenance: forged env.mfa from user input does not permit" {
+    let p = docs_policy()
+    // Editor without MFA: the write rule must not match.
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", one_role("editor")))
+    assert !principal.set_attr(attr_bool("env.mfa", true)).is_empty()
+    let snapshot = must_resource(ResourceSnapshot.new("tenant-a", "docs/spec"))
+    assert snapshot.set_attr(attr_bool("resource.frozen", false)).is_empty()
+    let context = ServerContext.new()
+    assert context.set_attr(attr_bool("env.mfa", false)).is_empty()
+    let r = Request.new(principal, "doc:write", snapshot, context)
+    assert p.evaluate(r).is_deny()
+}
+
+test "provenance: empty subject and bad roles are refused" {
+    assert AuthenticatedSubject.new("", "tenant-a", one_role("viewer")) is .Err(_)
+    assert AuthenticatedSubject.new(" ana", "tenant-a", one_role("viewer")) is .Err(_)
+    assert AuthenticatedSubject.new("ana", "tenant-a", one_role("")) is .Err(_)
+    assert AuthenticatedSubject.new("ana", "tenant-a", one_role("*")) is .Err(_)
+    assert AuthenticatedSubject.new("ana", "tenant-a", one_role("admin ")) is .Err(_)
+    let principal = must_subject(
+        AuthenticatedSubject.new("ana", "tenant-a", Vec.new<str>()))
+    assert !principal.add_role("*").is_empty()
+    assert principal.add_role("viewer").is_empty()
+}
+
+test "provenance: hand-built literals still fail closed in evaluate" {
+    let p = docs_policy()
+    // Same-package literal construction (the only kind possible;
+    // fields are private outside this package) with duplicate
+    // attribute keys: denied, never first-wins.
+    let dup_attrs = Vec.new<Attr>()
+    dup_attrs.push(attr_str("subject.dept", "eng"))
+    dup_attrs.push(attr_str("subject.dept", "ops"))
+    let dup = Request {
+        principal: AuthenticatedSubject {
+            subject_id: "ana",
+            tenant: "tenant-a",
+            role_names: one_role("admin"),
+            subject_attrs: dup_attrs,
+        },
+        action_name: "doc:read",
+        resource_snapshot: ResourceSnapshot {
+            tenant: "tenant-a",
+            resource_id: "docs/spec",
+            resource_attrs: Vec.new<Attr>(),
+        },
+        server_context: ServerContext { env_attrs: Vec.new<Attr>() },
+    }
+    let d = p.evaluate(dup)
+    assert d.is_deny()
+    assert d.reason.contains("duplicate attribute")
+    // A forged env attribute smuggled into the subject source.
+    let forged_attrs = Vec.new<Attr>()
+    forged_attrs.push(attr_bool("env.mfa", true))
+    let forged = Request {
+        principal: AuthenticatedSubject {
+            subject_id: "ana",
+            tenant: "tenant-a",
+            role_names: one_role("editor"),
+            subject_attrs: forged_attrs,
+        },
+        action_name: "doc:write",
+        resource_snapshot: ResourceSnapshot {
+            tenant: "tenant-a",
+            resource_id: "docs/spec",
+            resource_attrs: Vec.new<Attr>(),
+        },
+        server_context: ServerContext { env_attrs: Vec.new<Attr>() },
+    }
+    assert p.evaluate(forged).is_deny()
+    // Empty subject with an admin role still permits nothing.
+    let anonymous = Request {
+        principal: AuthenticatedSubject {
+            subject_id: "",
+            tenant: "tenant-a",
+            role_names: one_role("admin"),
+            subject_attrs: Vec.new<Attr>(),
+        },
+        action_name: "doc:read",
+        resource_snapshot: ResourceSnapshot {
+            tenant: "tenant-a",
+            resource_id: "docs/spec",
+            resource_attrs: Vec.new<Attr>(),
+        },
+        server_context: ServerContext { env_attrs: Vec.new<Attr>() },
+    }
+    let anon = p.evaluate(anonymous)
+    assert anon.is_deny()
+    assert anon.reason.contains("invalid request")
+}
+
+test "resource traversal and encoding tricks are refused" {
+    assert ResourceSnapshot.new("tenant-a", "docs/../tenant-b/secret") is .Err(_)
+    assert ResourceSnapshot.new("tenant-a", "docs//secret") is .Err(_)
+    assert ResourceSnapshot.new("tenant-a", "docs/%2e%2e/secret") is .Err(_)
+    assert ResourceSnapshot.new("tenant-a", "docs\\secret") is .Err(_)
+    assert ResourceSnapshot.new("tenant-a", "/docs/spec") is .Err(_)
+    assert ResourceSnapshot.new("tenant-a", "") is .Err(_)
+    assert ResourceSnapshot.new("tenant-a", "docs/*") is .Err(_)
+    // A wildcard action is not a caller intent evaluate will serve.
+    let wild = make_request("ana", "tenant-a", "admin", "*", "docs/spec")
+    assert docs_policy().evaluate(wild).is_deny()
+    // A policy selector that is a bare wildcard segment or carries
+    // traversal is invalid, and evaluate permits nothing under it.
+    let p = Policy.new("bad-selector", "tenant-a")
+    let rule = Rule.permit("all")
+    rule.add_role("*")
+    rule.add_action("*")
+    rule.add_resource("/*")
+    p.add_rule(rule)
+    assert !p.validate().is_empty()
+    let r = make_request("ana", "tenant-a", "viewer", "doc:read", "docs/spec")
+    assert p.evaluate(r).is_deny()
+    let empty_selector = Policy.new("empty-selector", "tenant-a")
+    let bare = Rule.permit("bare")
+    bare.add_role("")
+    bare.add_action("")
+    bare.add_resource("")
+    empty_selector.add_rule(bare)
+    assert !empty_selector.validate().is_empty()
+    assert empty_selector.evaluate(r).is_deny()
+}
+
+test "json policy requires tenant and rejects duplicate keys" {
+    // Missing tenant_id.
+    assert parse_policy_json("{\"name\":\"x\",\"rules\":[]}") is .Err(_)
+    // Malformed tenant_id.
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant/a\",\"rules\":[]}") is .Err(_)
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"\",\"rules\":[]}") is .Err(_)
+    // Duplicate tenant_id: ambiguous, never first/last-wins.
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"tenant_id\":\"tenant-b\",\"rules\":[]}") is .Err(_)
+    // Duplicate effect inside a rule.
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"a\",\"effect\":\"deny\",\"effect\":\"permit\",\"roles\":[\"v\"],\"actions\":[\"r\"],\"resources\":[\"*\"]}]}") is .Err(_)
+    // Duplicate role key in the roles object.
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"roles\":{\"a\":[\"b\"],\"a\":[\"c\"]},\"rules\":[]}") is .Err(_)
+    // Empty selector strings in JSON are invalid, not a permit hole.
+    assert parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-a\",\"rules\":[{\"id\":\"a\",\"effect\":\"permit\",\"roles\":[\"\"],\"actions\":[\"\"],\"resources\":[\"\"]}]}") is .Err(_)
+    // A well-formed tenant policy loads and round-trips its tenant.
+    let parsed = parse_policy_json("{\"name\":\"x\",\"tenant_id\":\"tenant-b\",\"rules\":[]}")
+    assert parsed is .Ok(_)
+    let q = match parsed { .Ok(v) => v, .Err(_) => Policy.new("empty", "tenant-a") }
+    assert q.tenant_id() == "tenant-b"
+    assert policy_to_json(q).contains("\"tenant_id\":\"tenant-b\"")
+}
+
+test "ne type mismatch and integer extremes never hold" {
+    let hour = Vec.new<Attr>()
+    hour.push(attr_int("env.hour", 10))
+    assert !condition_holds(cond_ne_str("env.hour", "10"), hour)
+    let flag = Vec.new<Attr>()
+    flag.push(attr_bool("env.mfa", true))
+    assert !condition_holds(cond_ne_str("env.mfa", "true"), flag)
+    let dept = Vec.new<Attr>()
+    dept.push(attr_str("subject.dept", "eng"))
+    assert condition_holds(cond_ne_str("subject.dept", "ops"), dept)
+    // Ordered comparison at i64 extremes must not wrap.
+    let big = Vec.new<Attr>()
+    big.push(attr_int("env.hour", 9223372036854775807))
+    assert condition_holds(cond_gt("env.hour", -1), big)
+    assert !condition_holds(cond_lt("env.hour", -1), big)
+    assert !condition_holds(cond_gt("env.hour", 9223372036854775807), big)
 }
 
 // ---------- property tests ----------
@@ -319,7 +665,7 @@ test "json parsing is strict" {
 // permit/deny collisions happen often; every seed checks the
 // combining invariants directly.
 
-fn gen_rule(seed: u64, j: u64) -> Rule {
+priv fn gen_rule(seed: u64, j: u64) -> Rule {
     let roles = ["viewer", "editor", "admin", "*"]
     let actions = ["doc:read", "doc:write", "doc:*", "*"]
     let resources = ["docs/*", "docs/spec", "*", "billing/*"]
@@ -341,8 +687,8 @@ fn gen_rule(seed: u64, j: u64) -> Rule {
     rule
 }
 
-fn gen_policy(seed: u64, reversed: bool) -> Policy {
-    let p = Policy.new("gen")
+priv fn gen_policy(seed: u64, reversed: bool) -> Policy {
+    let p = Policy.new("gen", "tenant-a")
     p.inherit("admin", "editor")
     p.inherit("editor", "viewer")
     let count = seed % 5
@@ -366,16 +712,20 @@ fn gen_policy(seed: u64, reversed: bool) -> Policy {
     p
 }
 
-fn gen_request(seed: u64) -> Request {
+priv fn gen_request(seed: u64) -> Request {
     let roles = ["viewer", "editor", "admin", "guest"]
     let actions = ["doc:read", "doc:write", "billing:read"]
     let resources = ["docs/spec", "docs/other", "billing/invoice"]
-    let r = Request.new("subject-${seed}", actions[(seed / 3) % 3], resources[(seed / 5) % 3])
-    r.add_role(roles[seed % 4])
-    r.set_attr(attr_bool("env.mfa", seed % 2 == 0))
-    r.set_attr(attr_int("env.hour", (seed % 24).to_i64()))
-    r.set_attr(attr_str("subject.dept", if seed % 3 == 0 { "eng" } else { "ops" }))
-    r
+    let principal = must_subject(AuthenticatedSubject.new(
+        "subject-${seed}", "tenant-a", one_role(roles[seed % 4])))
+    assert principal.set_attr(
+        attr_str("subject.dept", if seed % 3 == 0 { "eng" } else { "ops" })).is_empty()
+    let context = ServerContext.new()
+    assert context.set_attr(attr_bool("env.mfa", seed % 2 == 0)).is_empty()
+    assert context.set_attr(attr_int("env.hour", (seed % 24).to_i64())).is_empty()
+    let snapshot = must_resource(
+        ResourceSnapshot.new("tenant-a", resources[(seed / 5) % 3]))
+    Request.new(principal, actions[(seed / 3) % 3], snapshot, context)
 }
 
 test "property: deny wins and no permit without a rule" {
@@ -445,6 +795,28 @@ test "property: adding a deny rule never creates a permit" {
     }
 }
 
+test "property: tenant crossing never permits" {
+    let seed: u64 = 0
+    loop {
+        if seed >= 300 { break }
+        let request = gen_request(seed)
+        // Same generated request, re-homed to another tenant: the
+        // subject, its roles, and the resource all move, the policy
+        // stays in tenant-a.
+        let foreign_principal = must_subject(AuthenticatedSubject.new(
+            request.subject(), "tenant-b", request.roles()))
+        let foreign_snapshot = must_resource(
+            ResourceSnapshot.new("tenant-b", request.resource()))
+        let foreign = Request.new(
+            foreign_principal, request.action(), foreign_snapshot, ServerContext.new())
+        let d = gen_policy(seed, false).evaluate(foreign)
+        assert d.is_deny()
+        assert d.matched_permits.is_empty()
+        assert d.trace.is_empty()
+        seed = seed + 1
+    }
+}
+
 test "property: generated policies round trip through json" {
     let seed: u64 = 0
     loop {
@@ -452,7 +824,7 @@ test "property: generated policies round trip through json" {
         let p = gen_policy(seed, false)
         let reparsed = parse_policy_json(policy_to_json(p))
         assert reparsed is .Ok(_)
-        let q = match reparsed { .Ok(v) => v, .Err(_) => Policy.new("empty") }
+        let q = match reparsed { .Ok(v) => v, .Err(_) => Policy.new("empty", "tenant-a") }
         let request = gen_request(seed)
         assert effect_name(p.evaluate(request).effect) == effect_name(q.evaluate(request).effect)
         seed = seed + 1

@@ -5,8 +5,10 @@ transitive role inheritance, ABAC attribute conditions, deny-overrides
 combining, obligations, and decisions that explain themselves with a
 per-rule trace. Policies are built in code or parsed from strict JSON.
 Evaluation is deterministic, in-process, and free of I/O and clock
-reads: the caller supplies the subject, action, resource, and every
-attribute, and the engine returns a decision.
+reads: the caller supplies an authenticated subject, an action, a
+resource snapshot, and server context, and the engine returns a
+decision. Tenant isolation and attribute provenance are part of the
+model, not caller convention (see below).
 
 ## Semantics
 
@@ -53,6 +55,45 @@ attribute the request does not carry is false for every operator,
 including `ne`: absence is never evidence. A type mismatch is false
 the same way.
 
+**Tenants.** Every policy, authenticated subject, resource
+snapshot, and decision carries a tenant id (`[a-z0-9._-]`,
+starting alphanumeric, no dot segments). `evaluate` denies before
+any rule runs when the subject, resource, and policy tenants do not
+all agree, and that denial carries no trace and no effective roles,
+so one tenant learns nothing about another's policy. A role name
+such as `admin` in one tenant therefore means nothing in another,
+even if policies are accidentally merged or a foreign resource
+record is handed in. Decisions record both `tenant_id` and
+`policy_tenant_id` for audit.
+
+**Provenance.** Attributes are bound to their source by type, and
+each builder rejects keys outside its namespace:
+
+- `AuthenticatedSubject` — built only by the authentication layer
+  after verifying credentials; carries subject id, tenant, roles,
+  and `subject.*` attributes. Empty subjects, malformed tenants,
+  and wildcard/blank roles are refused.
+- `ServerContext` — server-observed `env.*` facts (MFA, hour,
+  network zone), built by server code, never from request input.
+- `ResourceSnapshot` — a resource as loaded from the store: owning
+  tenant, id, and `resource.*` attributes. Resource ids with
+  traversal (`docs/../other`), empty segments, backslashes, or
+  percent-encoded separators are refused.
+
+Untrusted input has no builder that can write `subject.*`, `env.*`,
+or `resource.*`, so merging user JSON into a request cannot forge
+`env.mfa` or `resource.owner`. The reserved keys `subject.id`,
+`subject.tenant`, `subject.roles`, `resource.id`, and
+`resource.tenant` are injected by the engine from the trusted
+builders and cannot be set. Builder fields are private, and
+`evaluate` re-validates everything — empty subject/tenant, duplicate
+attribute keys, misplaced namespaces, malformed action/resource,
+and invalid policies all deny rather than being trusted, however
+the request was constructed. This is type discipline against
+untrusted data and accidental merges; it is not a sandbox against
+the host program, whose own code can call any constructor — keep
+`AuthenticatedSubject.new` behind the authentication layer.
+
 **Obligations** are instructions attached to rules — log this, redact
 that field, notify the owner, require a step-up check. A decision
 carries the obligations of the winning side only: deny rules for a
@@ -82,7 +123,7 @@ clock, or randomness.
 ## Quick start
 
 ```blood
-let policy = Policy.new("docs")
+let policy = Policy.new("docs", "tenant-a")
 policy.inherit("admin", "editor")
 policy.inherit("editor", "viewer")
 
@@ -100,10 +141,22 @@ frozen.add_resource("docs/*")
 frozen.add_condition(cond_eq_bool("resource.frozen", true))
 policy.add_rule(frozen)
 
-let request = Request.new("ana", "doc:read", "docs/spec")
-request.add_role("editor")
-request.set_attr(attr_str("subject.dept", "eng"))
-request.set_attr(attr_bool("resource.frozen", false))
+let roles = Vec.new<str>()
+roles.push("editor")
+// Only the authentication layer builds this, after verifying
+// credentials; Err means the identity data itself is malformed.
+let principal = match AuthenticatedSubject.new("ana", "tenant-a", roles) {
+    .Ok(v) => v,
+    .Err(msg) => return,
+}
+let refused = principal.set_attr(attr_str("subject.dept", "eng"))
+let snapshot = match ResourceSnapshot.new("tenant-a", "docs/spec") {
+    .Ok(v) => v,
+    .Err(msg) => return,
+}
+let refused_resource = snapshot.set_attr(attr_bool("resource.frozen", false))
+let context = ServerContext.new()
+let request = Request.new(principal, "doc:read", snapshot, context)
 
 let decision = policy.evaluate(request)
 if decision.is_permit() {
@@ -115,20 +168,26 @@ Condition constructors cover the operator set: `cond_eq_str`,
 `cond_eq_int`, `cond_eq_bool`, `cond_ne_str`, `cond_in`,
 `cond_contains`, `cond_gt`, `cond_gte`, `cond_lt`, `cond_lte`,
 `cond_prefix`, and `cond_exists`. Attributes attach with `attr_str`,
-`attr_int`, `attr_bool`, and `attr_set`; setting a key twice replaces
-its value, so a request carries at most one value per key.
+`attr_int`, `attr_bool`, and `attr_set` through the builder that owns
+their namespace (`principal.set_attr`, `context.set_attr`,
+`snapshot.set_attr`), each returning `""` or the refusal reason;
+setting a key twice replaces its value from that same source, so a
+request carries at most one value per key. Conditions may also read
+the reserved keys (`subject.tenant`, `resource.tenant`, ...).
 
 ## Policies as JSON
 
 `parse_policy_json` loads a policy document, and `policy_to_json`
-writes one back. Parsing is strict: unknown keys, wrong types,
-unknown effects or operators, duplicate rule ids, and empty selectors
-are errors, never silent defaults, so a policy that loads is a policy
-that validates.
+writes one back. Parsing is strict: unknown or duplicate keys (at
+every level, including a duplicated `tenant_id` or `effect`), wrong
+types, unknown effects or operators, duplicate rule ids, empty
+selectors, and a missing or malformed `tenant_id` are errors, never
+silent defaults, so a policy that loads is a policy that validates.
 
 ```json
 {
   "name": "docs",
+  "tenant_id": "tenant-a",
   "roles": { "admin": ["editor"], "editor": ["viewer"] },
   "rules": [
     {
@@ -170,6 +229,7 @@ renders the whole account:
 ```text
 decision: deny
 policy: docs
+tenant: tenant-a policy tenant: tenant-a
 subject: ana action: doc:write resource: docs/spec
 effective roles: [editor, viewer]
 reason: deny rule matched; deny-overrides decides
@@ -188,26 +248,35 @@ a log line can point at the precise rule and condition that decided.
 ## Validation
 
 `policy.validate()` returns every structural problem it finds: empty
-policy name, duplicate or empty rule ids, empty selectors, empty
-condition attributes, empty obligation kinds, and role inheritance
-cycles or self-inheritance. An empty list means the policy is
-well-formed. Evaluation is safe without it — empty selectors match
-nothing and role closure terminates on cycles — but a policy worth
-trusting validates clean, and JSON-loaded policies always do.
+policy name, missing or malformed tenant id, duplicate or empty rule
+ids, empty or malformed selectors (including bare `/*` / `:*` and
+traversal in resource selectors), condition attributes outside the
+`subject`/`env`/`resource` namespaces, empty obligation kinds, and
+role inheritance cycles or self-inheritance. An empty list means the
+policy is well-formed. `evaluate` fails closed on any problem — an
+invalid policy permits nothing — and JSON-loaded policies always
+validate clean. `explain()` is an internal audit surface: it names
+both tenants, so do not return it verbatim to end users.
 
 ## Scope
 
-The engine decides; the caller gathers. Authentication, attribute
-collection, policy storage and distribution, and obligation discharge
-live with the application, which passes a complete request in and
-acts on the decision that comes back. Keeping evaluation pure makes
-it replayable: the same policy and request always produce the same
-decision, trace included, which is what audit and testing want.
+The engine decides; the caller gathers. Authentication (the only
+caller of `AuthenticatedSubject.new`), attribute collection from
+trusted sources, policy storage and distribution, and obligation
+discharge live with the application, which passes a complete request
+in and acts on the decision that comes back. Keeping evaluation pure
+makes it replayable: the same policy and request always produce the
+same decision, trace included, which is what audit and testing want.
+Known limits, stated plainly: decisions carry no policy version,
+timestamp, or expiry, and `is_permit()` does not check that
+obligations were discharged — discharge them before acting, every
+time. `contains` on a string attribute is substring matching; use a
+string-set attribute for membership tests.
 
 ## Development
 
 ```bash
-blood test   # unit tests plus property tests over generated policies
+blood test --release   # unit, negative tenant/provenance, and property tests plus property tests over generated policies
 cd examples && blood run    # the example in main.blood, with explanations printed
 ```
 

@@ -5,6 +5,21 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- Tenant isolation and attribute provenance (breaking): policies,
+  subjects, resources, and decisions carry a validated tenant id and
+  cross-tenant evaluation denies before any rule runs; requests are
+  built from `AuthenticatedSubject` (subject.*), `ServerContext`
+  (env.*), and `ResourceSnapshot` (resource.*) with private fields
+  and namespace-checked attributes, reserved engine-injected keys,
+  and fail-closed re-validation in `evaluate` (empty subject/tenant,
+  duplicate keys, misplaced namespaces, traversal resource ids, and
+  invalid policies all deny). Policy JSON requires `tenant_id` and
+  rejects duplicate keys at every level. `ne` on a type mismatch is
+  now false, ordered comparisons cannot wrap at i64 extremes, and
+  string-set equality is true set equality.
+
 - Library shape for registry listing (bloodbank): removed `entry` from the
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned

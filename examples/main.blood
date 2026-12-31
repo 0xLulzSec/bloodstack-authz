@@ -1,26 +1,77 @@
 namespace bloodstack_authz
 
-// Runnable example: a document policy loaded from JSON, evaluated for
-// an editor with MFA, then for the same editor once the document is
-// frozen. The deny rule wins in the second case, and both decisions
-// print their full explanation and trace.
+// Runnable example: a tenant-scoped document policy loaded from
+// JSON, evaluated for an editor with MFA, then for the same editor
+// once the document is frozen, then for an admin of another tenant.
+// The deny rule wins in the second case, tenant isolation decides
+// the third, and every decision prints its full explanation.
+
+priv fn example_request(frozen: bool) -> Request {
+    let roles = Vec.new<str>()
+    roles.push("editor")
+    let principal = match AuthenticatedSubject.new("ana", "tenant-a", roles) {
+        .Ok(v) => v,
+        .Err(_) => AuthenticatedSubject {
+            subject_id: "ana",
+            tenant: "tenant-a",
+            role_names: Vec.new<str>(),
+            subject_attrs: Vec.new<Attr>(),
+        },
+    }
+    let snapshot = match ResourceSnapshot.new("tenant-a", "docs/spec") {
+        .Ok(v) => v,
+        .Err(_) => ResourceSnapshot {
+            tenant: "tenant-a",
+            resource_id: "docs/spec",
+            resource_attrs: Vec.new<Attr>(),
+        },
+    }
+    let refused = snapshot.set_attr(attr_bool("resource.frozen", frozen))
+    let context = ServerContext.new()
+    let refused_env = context.set_attr(attr_bool("env.mfa", true))
+    if !refused.is_empty() || !refused_env.is_empty() {
+        // Attribute refusal is a programming error in this example;
+        // the request below simply evaluates without them.
+    }
+    Request.new(principal, "doc:write", snapshot, context)
+}
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let text = "{\"name\":\"docs\",\"roles\":{\"admin\":[\"editor\"],\"editor\":[\"viewer\"]},\"rules\":[{\"id\":\"viewer-read\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"obligations\":[{\"kind\":\"log\",\"detail\":\"access\"}]},{\"id\":\"editor-write\",\"effect\":\"permit\",\"roles\":[\"editor\"],\"actions\":[\"doc:write\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.mfa\",\"op\":\"eq\",\"value\":true}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"write\"},{\"kind\":\"notify\",\"detail\":\"owner\"}]},{\"id\":\"frozen\",\"effect\":\"deny\",\"roles\":[\"*\"],\"actions\":[\"doc:write\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"resource.frozen\",\"op\":\"eq\",\"value\":true}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"denied-write\"}]}]}"
+    let text = "{\"name\":\"docs\",\"tenant_id\":\"tenant-a\",\"roles\":{\"admin\":[\"editor\"],\"editor\":[\"viewer\"]},\"rules\":[{\"id\":\"viewer-read\",\"effect\":\"permit\",\"roles\":[\"viewer\"],\"actions\":[\"doc:read\"],\"resources\":[\"docs/*\"],\"obligations\":[{\"kind\":\"log\",\"detail\":\"access\"}]},{\"id\":\"editor-write\",\"effect\":\"permit\",\"roles\":[\"editor\"],\"actions\":[\"doc:write\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"env.mfa\",\"op\":\"eq\",\"value\":true}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"write\"},{\"kind\":\"notify\",\"detail\":\"owner\"}]},{\"id\":\"frozen\",\"effect\":\"deny\",\"roles\":[\"*\"],\"actions\":[\"doc:write\"],\"resources\":[\"docs/*\"],\"conditions\":[{\"attr\":\"resource.frozen\",\"op\":\"eq\",\"value\":true}],\"obligations\":[{\"kind\":\"log\",\"detail\":\"denied-write\"}]}]}"
     let parsed = parse_policy_json(text)
     if parsed is .Err(msg) {
         std.sys.Stdio.write_out("policy error: ${msg}\n")?
         return
     }
-    let policy = match parsed { .Ok(p) => p, .Err(_) => Policy.new("empty") }
+    let policy = match parsed { .Ok(p) => p, .Err(_) => Policy.new("empty", "tenant-a") }
 
-    let request = Request.new("ana", "doc:write", "docs/spec")
-    request.add_role("editor")
-    request.set_attr(attr_bool("env.mfa", true))
-    request.set_attr(attr_bool("resource.frozen", false))
-    std.sys.Stdio.write_out(policy.evaluate(request).explain())?
+    std.sys.Stdio.write_out(policy.evaluate(example_request(false)).explain())?
     std.sys.Stdio.write_out("\n")?
 
-    request.set_attr(attr_bool("resource.frozen", true))
+    std.sys.Stdio.write_out(policy.evaluate(example_request(true)).explain())?
+    std.sys.Stdio.write_out("\n")?
+
+    // An admin of tenant-b against tenant-a's policy: denied by
+    // tenant isolation before any rule is evaluated.
+    let roles = Vec.new<str>()
+    roles.push("admin")
+    let foreign = match AuthenticatedSubject.new("mallory", "tenant-b", roles) {
+        .Ok(v) => v,
+        .Err(_) => AuthenticatedSubject {
+            subject_id: "mallory",
+            tenant: "tenant-b",
+            role_names: Vec.new<str>(),
+            subject_attrs: Vec.new<Attr>(),
+        },
+    }
+    let snapshot = match ResourceSnapshot.new("tenant-b", "docs/spec") {
+        .Ok(v) => v,
+        .Err(_) => ResourceSnapshot {
+            tenant: "tenant-b",
+            resource_id: "docs/spec",
+            resource_attrs: Vec.new<Attr>(),
+        },
+    }
+    let request = Request.new(foreign, "doc:read", snapshot, ServerContext.new())
     std.sys.Stdio.write_out(policy.evaluate(request).explain())?
 }

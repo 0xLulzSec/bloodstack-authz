@@ -31,6 +31,25 @@ namespace bloodstack_authz
 // kind and detail. The caller must discharge every obligation before
 // acting on the decision; an obligation that cannot be discharged
 // means the action must not proceed.
+//
+// Tenant isolation and attribute provenance are part of the model,
+// not caller convention. Every policy, authenticated subject,
+// resource snapshot, and decision carries a tenant id, and evaluate
+// denies (without evaluating any rule) when the subject, resource,
+// and policy tenants do not all agree, so a role name such as
+// "admin" in one tenant means nothing in another. Attributes are
+// bound to their source by type: subject.* attributes live on
+// AuthenticatedSubject (built only by the authentication layer),
+// env.* on ServerContext (server-observed facts such as MFA), and
+// resource.* on ResourceSnapshot (loaded from the store). Each
+// builder rejects keys outside its namespace, so untrusted input
+// merged into a request cannot forge env.mfa or resource.owner.
+// The reserved keys subject.id, subject.tenant, subject.roles,
+// resource.id, and resource.tenant are injected by the engine and
+// cannot be set by any builder. Evaluate re-validates all of this
+// and fails closed, so even a hand-built struct literal with an
+// empty subject, duplicate attribute keys, or a misplaced namespace
+// is denied rather than trusted.
 
 @derive(Copy)
 pub enum Effect {
@@ -92,16 +111,44 @@ pub struct RoleEdge {
 
 pub struct Policy {
     pub name: str
+    tenant: str
     pub rules: Vec<Rule>
     pub role_edges: Vec<RoleEdge>
 }
 
+// The authenticated principal. Fields are private: code outside this
+// package cannot build one with a struct literal or mutate it, only
+// through AuthenticatedSubject.new, which the authentication layer
+// calls after verifying credentials. It carries the subject id, the
+// tenant the subject authenticated into, the subject's roles in that
+// tenant, and subject.* attributes from the identity store.
+pub struct AuthenticatedSubject {
+    subject_id: str
+    tenant: str
+    role_names: Vec<str>
+    subject_attrs: Vec<Attr>
+}
+
+// Server-observed environment facts (env.*): MFA state, hour,
+// network zone. Built by server code, never from request input.
+pub struct ServerContext {
+    env_attrs: Vec<Attr>
+}
+
+// A resource as loaded from the store: its owning tenant, its id,
+// and resource.* attributes. The tenant comes from the stored
+// record, not from a caller-supplied path or URL.
+pub struct ResourceSnapshot {
+    tenant: str
+    resource_id: str
+    resource_attrs: Vec<Attr>
+}
+
 pub struct Request {
-    pub subject: str
-    pub roles: Vec<str>
-    pub action: str
-    pub resource: str
-    pub attrs: Vec<Attr>
+    principal: AuthenticatedSubject
+    action_name: str
+    resource_snapshot: ResourceSnapshot
+    server_context: ServerContext
 }
 
 pub struct TraceEntry {
@@ -115,6 +162,8 @@ pub struct Decision {
     pub effect: Effect
     pub reason: str
     pub policy_name: str
+    pub tenant_id: str
+    pub policy_tenant_id: str
     pub subject: str
     pub action: str
     pub resource: str
@@ -170,6 +219,187 @@ pub fn value_text(value: AttrValue) -> str {
         AttrValue.Bool { v } => "${v}",
         AttrValue.StrSet { v } => "[${std.text.join(v, ", ")}]",
     }
+}
+
+// ---------- tenant and provenance validation ----------
+//
+// Every check returns "" when the value is acceptable, else why not.
+// The same checks run in the builders (reject early) and again in
+// evaluate (fail closed), so no construction path bypasses them.
+
+fn has_control(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Tenant ids are compared exactly and appear in audit output, so
+// they are restricted to a conservative lowercase alphabet: no
+// whitespace, slashes, wildcards, case variants, or dot segments
+// that could alias another tenant after downstream normalization.
+pub fn tenant_id_error(tenant_id: str) -> str {
+    if tenant_id.is_empty() { return "tenant id is empty" }
+    if tenant_id.len() > 128 { return "tenant id is too long" }
+    if tenant_id.contains("..") { return "tenant id contains a dot segment" }
+    let i: u64 = 0
+    loop {
+        if i >= tenant_id.len() { break }
+        let b = tenant_id.byte(i)
+        let alnum = (b >= 48 && b <= 57) || (b >= 97 && b <= 122)
+        if i == 0 && !alnum { return "tenant id must start with a letter or digit" }
+        if !alnum && b != 46 && b != 95 && b != 45 {
+            return "tenant id contains a character outside [a-z0-9._-]"
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn valid_tenant_id(tenant_id: str) -> bool {
+    tenant_id_error(tenant_id).is_empty()
+}
+
+fn subject_error(subject: str) -> str {
+    if subject.is_empty() { return "subject is empty" }
+    if subject.len() > 256 { return "subject is too long" }
+    if has_control(subject) { return "subject contains control characters" }
+    if subject.starts_with(" ") || subject.ends_with(" ") {
+        return "subject has leading or trailing whitespace"
+    }
+    ""
+}
+
+// A role a subject can hold. "*" is a selector wildcard, never a
+// held role.
+fn role_error(role: str) -> str {
+    if role.is_empty() { return "role is empty" }
+    if role.len() > 128 { return "role is too long" }
+    if role == "*" { return "role * is a wildcard selector, not a held role" }
+    if has_control(role) || role.contains(" ") {
+        return "role contains whitespace or control characters"
+    }
+    ""
+}
+
+fn action_error(action: str) -> str {
+    if action.is_empty() { return "action is empty" }
+    if action.len() > 256 { return "action is too long" }
+    if has_control(action) || action.contains(" ") {
+        return "action contains whitespace or control characters"
+    }
+    if action.contains("*") { return "action contains a wildcard" }
+    ""
+}
+
+// Resource ids are matched by prefix selectors, so traversal and
+// encoding tricks that a downstream path resolver would collapse
+// into another tenant's resource are rejected outright.
+fn resource_error(resource: str) -> str {
+    if resource.is_empty() { return "resource is empty" }
+    if resource.len() > 512 { return "resource is too long" }
+    if has_control(resource) || resource.contains(" ") {
+        return "resource contains whitespace or control characters"
+    }
+    if resource.contains("\\") { return "resource contains a backslash" }
+    if resource.contains("*") { return "resource contains a wildcard" }
+    if resource.contains("//") { return "resource contains an empty segment" }
+    if resource.starts_with("/") || resource.ends_with("/") {
+        return "resource has a leading or trailing slash"
+    }
+    if resource.contains("%2e") || resource.contains("%2E")
+        || resource.contains("%2f") || resource.contains("%2F")
+        || resource.contains("%5c") || resource.contains("%5C") {
+        return "resource contains a percent-encoded separator or dot"
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i > resource.len() { break }
+        if i == resource.len() || resource.byte(i) == 47 {
+            let segment = resource[start..i]
+            if segment == "." || segment == ".." {
+                return "resource contains a dot segment"
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn is_reserved_attr(key: str) -> bool {
+    key == "subject.id" || key == "subject.tenant" || key == "subject.roles"
+        || key == "resource.id" || key == "resource.tenant"
+}
+
+// Attribute keys are namespaced by source. Only subject.*, env.*,
+// and resource.* exist; anything else (user.*, context.*, a bare
+// name) has no trusted source and is rejected.
+fn attr_key_error(key: str) -> str {
+    let suffix = ""
+    if key.starts_with("subject.") { suffix = key[8..key.len()] }
+    else if key.starts_with("env.") { suffix = key[4..key.len()] }
+    else if key.starts_with("resource.") { suffix = key[9..key.len()] }
+    else { return "attribute ${key} is outside the subject/env/resource namespaces" }
+    if suffix.is_empty() { return "attribute ${key} has an empty name" }
+    if suffix.starts_with(".") || suffix.ends_with(".") || suffix.contains("..") {
+        return "attribute ${key} has a malformed name"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= suffix.len() { break }
+        let b = suffix.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 95 || b == 45 || b == 46
+        if !ok { return "attribute ${key} has a character outside [a-z0-9_.-]" }
+        i = i + 1
+    }
+    ""
+}
+
+// One source's attribute list: every key inside the source's
+// namespace, no reserved keys, no duplicates.
+fn source_attrs_error(attrs: Vec<Attr>, source_prefix: str) -> str {
+    let seen = Vec.new<str>()
+    for a in attrs {
+        let key_problem = attr_key_error(a.key)
+        if !key_problem.is_empty() { return key_problem }
+        if !a.key.starts_with(source_prefix) {
+            return "attribute ${a.key} does not belong to the ${source_prefix} source"
+        }
+        if is_reserved_attr(a.key) {
+            return "attribute ${a.key} is reserved and set by the engine"
+        }
+        if seen.contains(a.key) {
+            return "duplicate attribute ${a.key}"
+        }
+        seen.push(a.key.clone())
+    }
+    ""
+}
+
+// Returns the updated list (the key replaces any earlier value from
+// the same source), or why the attribute was refused.
+fn set_source_attr(attrs: Vec<Attr>, attr: Attr, source_prefix: str) -> Result<Vec<Attr>, str> {
+    let key_problem = attr_key_error(attr.key)
+    if !key_problem.is_empty() { return .Err(key_problem) }
+    if !attr.key.starts_with(source_prefix) {
+        return .Err("attribute ${attr.key} does not belong to the ${source_prefix} source")
+    }
+    if is_reserved_attr(attr.key) {
+        return .Err("attribute ${attr.key} is reserved and set by the engine")
+    }
+    let kept = Vec.new<Attr>()
+    for a in attrs {
+        if a.key != attr.key { kept.push(a.clone()) }
+    }
+    kept.push(attr.clone())
+    .Ok(kept)
 }
 
 // ---------- constructors ----------
@@ -282,13 +512,19 @@ pub fn Rule.add_obligation(mut r: Rule, obligation: Obligation) {
     r.obligations.push(obligation.clone())
 }
 
-pub fn Policy.new(name: str) -> Policy {
+// A policy belongs to exactly one tenant. An empty or malformed
+// tenant id makes the policy invalid: validate reports it and
+// evaluate denies every request against it.
+pub fn Policy.new(name: str, tenant_id: str) -> Policy {
     Policy {
         name: name.clone(),
+        tenant: tenant_id.clone(),
         rules: Vec.new<Rule>(),
         role_edges: Vec.new<RoleEdge>(),
     }
 }
+
+pub fn Policy.tenant_id(p: Policy) -> str { p.tenant.clone() }
 
 pub fn Policy.add_rule(mut p: Policy, rule: Rule) {
     p.rules.push(rule.clone())
@@ -302,33 +538,164 @@ pub fn Policy.inherit(mut p: Policy, role: str, parent: str) {
     p.role_edges.push(RoleEdge { role: role.clone(), inherits: parent.clone() })
 }
 
-pub fn Request.new(subject: str, action: str, resource: str) -> Request {
+// ---------- trusted builders ----------
+//
+// These constructors are the provenance boundary. Only the
+// authentication layer should call AuthenticatedSubject.new, and
+// only after verifying credentials; only server code builds a
+// ServerContext; only the store layer builds a ResourceSnapshot
+// from a stored record. Untrusted input has no builder that can
+// write subject.*, env.*, or resource.* attributes. (In-process
+// code can of course call anything; the types stop untrusted data
+// and accidental merges from becoming trusted attributes, they are
+// not a sandbox against the host program itself.)
+
+pub fn AuthenticatedSubject.new(
+    subject: str,
+    tenant_id: str,
+    roles: Vec<str>,
+) -> Result<AuthenticatedSubject, str> {
+    let subject_problem = subject_error(subject)
+    if !subject_problem.is_empty() { return .Err(subject_problem) }
+    let tenant_problem = tenant_id_error(tenant_id)
+    if !tenant_problem.is_empty() { return .Err(tenant_problem) }
+    let held = Vec.new<str>()
+    for role in roles {
+        let role_problem = role_error(role)
+        if !role_problem.is_empty() { return .Err(role_problem) }
+        if !held.contains(role) { held.push(role.clone()) }
+    }
+    .Ok(AuthenticatedSubject {
+        subject_id: subject.clone(),
+        tenant: tenant_id.clone(),
+        role_names: held,
+        subject_attrs: Vec.new<Attr>(),
+    })
+}
+
+pub fn AuthenticatedSubject.subject(s: AuthenticatedSubject) -> str {
+    s.subject_id.clone()
+}
+
+pub fn AuthenticatedSubject.tenant_id(s: AuthenticatedSubject) -> str {
+    s.tenant.clone()
+}
+
+pub fn AuthenticatedSubject.roles(s: AuthenticatedSubject) -> Vec<str> {
+    s.role_names.clone()
+}
+
+// Returns "" on success, else why the role was refused.
+pub fn AuthenticatedSubject.add_role(mut s: AuthenticatedSubject, role: str) -> str {
+    let problem = role_error(role)
+    if !problem.is_empty() { return problem }
+    if !s.role_names.contains(role) { s.role_names.push(role.clone()) }
+    ""
+}
+
+// subject.* attributes only; setting a key replaces the earlier
+// value from this same source. Returns "" or the refusal reason.
+pub fn AuthenticatedSubject.set_attr(mut s: AuthenticatedSubject, attr: Attr) -> str {
+    match set_source_attr(s.subject_attrs, attr, "subject.") {
+        .Ok(attrs) => { s.subject_attrs = attrs; "" },
+        .Err(problem) => problem,
+    }
+}
+
+pub fn ServerContext.new() -> ServerContext {
+    ServerContext { env_attrs: Vec.new<Attr>() }
+}
+
+// env.* attributes only. Returns "" or the refusal reason.
+pub fn ServerContext.set_attr(mut c: ServerContext, attr: Attr) -> str {
+    match set_source_attr(c.env_attrs, attr, "env.") {
+        .Ok(attrs) => { c.env_attrs = attrs; "" },
+        .Err(problem) => problem,
+    }
+}
+
+pub fn ResourceSnapshot.new(
+    tenant_id: str,
+    resource: str,
+) -> Result<ResourceSnapshot, str> {
+    let tenant_problem = tenant_id_error(tenant_id)
+    if !tenant_problem.is_empty() { return .Err(tenant_problem) }
+    let resource_problem = resource_error(resource)
+    if !resource_problem.is_empty() { return .Err(resource_problem) }
+    .Ok(ResourceSnapshot {
+        tenant: tenant_id.clone(),
+        resource_id: resource.clone(),
+        resource_attrs: Vec.new<Attr>(),
+    })
+}
+
+pub fn ResourceSnapshot.tenant_id(r: ResourceSnapshot) -> str {
+    r.tenant.clone()
+}
+
+pub fn ResourceSnapshot.resource(r: ResourceSnapshot) -> str {
+    r.resource_id.clone()
+}
+
+// resource.* attributes only. Returns "" or the refusal reason.
+pub fn ResourceSnapshot.set_attr(mut r: ResourceSnapshot, attr: Attr) -> str {
+    match set_source_attr(r.resource_attrs, attr, "resource.") {
+        .Ok(attrs) => { r.resource_attrs = attrs; "" },
+        .Err(problem) => problem,
+    }
+}
+
+// The action is the caller's intent and may come from untrusted
+// input; everything else in a request is a trusted builder value.
+// A malformed action or a tenant disagreement is not a constructor
+// error: evaluate denies it, so the denial is auditable.
+pub fn Request.new(
+    principal: AuthenticatedSubject,
+    action: str,
+    resource: ResourceSnapshot,
+    context: ServerContext,
+) -> Request {
     Request {
-        subject: subject.clone(),
-        roles: Vec.new<str>(),
-        action: action.clone(),
-        resource: resource.clone(),
-        attrs: Vec.new<Attr>(),
+        principal: principal.clone(),
+        action_name: action.clone(),
+        resource_snapshot: resource.clone(),
+        server_context: context.clone(),
     }
 }
 
-pub fn Request.add_role(mut r: Request, role: str) {
-    if !r.roles.contains(role) { r.roles.push(role.clone()) }
+pub fn Request.subject(r: Request) -> str { r.principal.subject_id.clone() }
+
+pub fn Request.tenant_id(r: Request) -> str { r.principal.tenant.clone() }
+
+pub fn Request.action(r: Request) -> str { r.action_name.clone() }
+
+pub fn Request.resource(r: Request) -> str {
+    r.resource_snapshot.resource_id.clone()
 }
 
-// Setting an attribute replaces any earlier value for the same key,
-// so a request carries at most one value per key.
-pub fn Request.set_attr(mut r: Request, attr: Attr) {
-    let kept = Vec.new<Attr>()
-    for a in r.attrs {
-        if a.key != attr.key { kept.push(a.clone()) }
-    }
-    kept.push(attr.clone())
-    r.attrs = kept
+pub fn Request.resource_tenant_id(r: Request) -> str {
+    r.resource_snapshot.tenant.clone()
+}
+
+pub fn Request.roles(r: Request) -> Vec<str> { r.principal.role_names.clone() }
+
+// Every attribute the engine will read: the three sources plus the
+// reserved keys the engine injects from the trusted builders.
+pub fn Request.attrs(r: Request) -> Vec<Attr> {
+    let out = Vec.new<Attr>()
+    for a in r.principal.subject_attrs { out.push(a.clone()) }
+    for a in r.server_context.env_attrs { out.push(a.clone()) }
+    for a in r.resource_snapshot.resource_attrs { out.push(a.clone()) }
+    out.push(attr_str("subject.id", r.principal.subject_id))
+    out.push(attr_str("subject.tenant", r.principal.tenant))
+    out.push(attr_set("subject.roles", r.principal.role_names))
+    out.push(attr_str("resource.id", r.resource_snapshot.resource_id))
+    out.push(attr_str("resource.tenant", r.resource_snapshot.tenant))
+    out
 }
 
 pub fn Request.get_attr(r: Request, key: str) -> Option<AttrValue> {
-    for a in r.attrs {
+    for a in r.attrs() {
         if a.key == key { return .Some(a.value.clone()) }
     }
     .None
@@ -340,6 +707,7 @@ pub fn Request.get_attr(r: Request, key: str) -> Option<AttrValue> {
 // wildcard that matches by prefix: "docs/*" matches "docs/a/b" and
 // "doc:*" matches "doc:read". No other glob syntax exists.
 pub fn pattern_match(pattern: str, value: str) -> bool {
+    if pattern.is_empty() || value.is_empty() { return false }
     if pattern == "*" { return true }
     if pattern.ends_with("/*") || pattern.ends_with(":*") {
         return value.starts_with(pattern[0..pattern.len() - 1])
@@ -402,9 +770,13 @@ fn values_equal(a: AttrValue, b: AttrValue) -> bool {
         },
         AttrValue.StrSet { v } => match b {
             AttrValue.StrSet { v: w } => {
-                if v.len() != w.len() { return false }
+                // True set equality: duplicates collapse, so
+                // [a, a] equals [a] but never [a, b].
                 for x in v {
                     if !w.contains(x) { return false }
+                }
+                for x in w {
+                    if !v.contains(x) { return false }
                 }
                 true
             },
@@ -413,9 +785,25 @@ fn values_equal(a: AttrValue, b: AttrValue) -> bool {
     }
 }
 
+fn same_type(a: AttrValue, b: AttrValue) -> bool {
+    match a {
+        AttrValue.Str { v: _ } => match b { AttrValue.Str { v: _ } => true, _ => false },
+        AttrValue.Int { v: _ } => match b { AttrValue.Int { v: _ } => true, _ => false },
+        AttrValue.Bool { v: _ } => match b { AttrValue.Bool { v: _ } => true, _ => false },
+        AttrValue.StrSet { v: _ } => match b { AttrValue.StrSet { v: _ } => true, _ => false },
+    }
+}
+
+fn lookup_attr(attrs: Vec<Attr>, key: str) -> Option<AttrValue> {
+    for a in attrs {
+        if a.key == key { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
 // Returns "" when the condition holds, else why it does not.
-fn condition_failure(c: Condition, request: Request) -> str {
-    let found = request.get_attr(c.attr)
+fn condition_failure(c: Condition, attrs: Vec<Attr>) -> str {
+    let found = lookup_attr(attrs, c.attr)
     if found is .None {
         return "attribute ${c.attr} is absent"
     }
@@ -426,8 +814,10 @@ fn condition_failure(c: Condition, request: Request) -> str {
         return "${c.attr} is ${value_text(actual)}, not ${value_text(c.value)}"
     }
     if c.op is .Ne {
-        if !values_equal(actual, c.value) { return "" }
-        return "${c.attr} equals the excluded value ${value_text(c.value)}"
+        // A type mismatch is false, never "not equal": swapping an
+        // attribute's type must not satisfy an exclusion condition.
+        if same_type(actual, c.value) && !values_equal(actual, c.value) { return "" }
+        return "${c.attr} is ${value_text(actual)}, not a value of the excluded type differing from ${value_text(c.value)}"
     }
     if c.op is .In {
         let ok = match c.value {
@@ -467,22 +857,25 @@ fn condition_failure(c: Condition, request: Request) -> str {
         return "${c.attr} is ${value_text(actual)}, without prefix ${value_text(c.value)}"
     }
     // Ordered comparisons are integer-only; other types never hold.
-    let pair: Option<i64> = match actual {
-        AttrValue.Int { v } => match c.value {
-            AttrValue.Int { v: w } => .Some(v - w),
-            _ => .None,
+    // Compared directly, never by subtraction, so i64 extremes
+    // cannot wrap into the opposite verdict.
+    let comparable = match actual {
+        AttrValue.Int { v: _ } => match c.value {
+            AttrValue.Int { v: _ } => true,
+            _ => false,
         },
-        _ => .None,
+        _ => false,
     }
-    if pair is .None {
+    if !comparable {
         return "${c.attr} is ${value_text(actual)}, not an integer comparable to ${value_text(c.value)}"
     }
-    let diff = pair ?? 0
+    let left = match actual { AttrValue.Int { v } => v, _ => 0 }
+    let right = match c.value { AttrValue.Int { v } => v, _ => 0 }
     let ok = match c.op {
-        Op.Gt => diff > 0,
-        Op.Gte => diff >= 0,
-        Op.Lt => diff < 0,
-        Op.Lte => diff <= 0,
+        Op.Gt => left > right,
+        Op.Gte => left >= right,
+        Op.Lt => left < right,
+        Op.Lte => left <= right,
         _ => false,
     }
     if ok { return "" }
@@ -491,19 +884,24 @@ fn condition_failure(c: Condition, request: Request) -> str {
 
 // ---------- evaluation ----------
 
-fn rule_trace(rule: Rule, request: Request, effective_roles: Vec<str>) -> TraceEntry {
+fn rule_trace(
+    rule: Rule,
+    request: Request,
+    effective_roles: Vec<str>,
+    attrs: Vec<Attr>,
+) -> TraceEntry {
     let failures = Vec.new<str>()
     if !role_selector_match(rule.roles, effective_roles) {
         failures.push("role selector [${std.text.join(rule.roles, ", ")}] does not match effective roles [${std.text.join(effective_roles, ", ")}]")
     }
-    if !selector_match(rule.actions, request.action) {
-        failures.push("action selector [${std.text.join(rule.actions, ", ")}] does not match ${request.action}")
+    if !selector_match(rule.actions, request.action_name) {
+        failures.push("action selector [${std.text.join(rule.actions, ", ")}] does not match ${request.action_name}")
     }
-    if !selector_match(rule.resources, request.resource) {
-        failures.push("resource selector [${std.text.join(rule.resources, ", ")}] does not match ${request.resource}")
+    if !selector_match(rule.resources, request.resource_snapshot.resource_id) {
+        failures.push("resource selector [${std.text.join(rule.resources, ", ")}] does not match ${request.resource_snapshot.resource_id}")
     }
     for c in rule.conditions {
-        let failure = condition_failure(c, request)
+        let failure = condition_failure(c, attrs)
         if !failure.is_empty() {
             failures.push("condition ${c.attr} ${op_name(c.op)} ${value_text(c.value)}: ${failure}")
         }
@@ -524,10 +922,12 @@ fn rule_trace(rule: Rule, request: Request, effective_roles: Vec<str>) -> TraceE
     }
 }
 
-fn collect_obligations(p: Policy, winning_ids: Vec<str>) -> Vec<Obligation> {
+// Obligations come from the matched rule objects themselves, never
+// by re-matching ids, so a same-id rule on the losing side cannot
+// leak its obligations into the decision.
+fn collect_obligations(winning: Vec<Rule>) -> Vec<Obligation> {
     let out = Vec.new<Obligation>()
-    for rule in p.rules {
-        if !winning_ids.contains(rule.id) { continue }
+    for rule in winning {
         for o in rule.obligations {
             let seen = false
             for existing in out {
@@ -541,18 +941,95 @@ fn collect_obligations(p: Policy, winning_ids: Vec<str>) -> Vec<Obligation> {
     out
 }
 
+// Every provenance problem in a request, however it was built.
+// Builders reject these early; evaluate checks again so a struct
+// literal (same-package code, a future deserializer) cannot smuggle
+// an empty subject, duplicate keys, or a forged namespace past it.
+fn request_problems(request: Request) -> Vec<str> {
+    let problems = Vec.new<str>()
+    let subject_problem = subject_error(request.principal.subject_id)
+    if !subject_problem.is_empty() { problems.push(subject_problem) }
+    let tenant_problem = tenant_id_error(request.principal.tenant)
+    if !tenant_problem.is_empty() {
+        problems.push("subject ${tenant_problem}")
+    }
+    for role in request.principal.role_names {
+        let problem = role_error(role)
+        if !problem.is_empty() { problems.push(problem) }
+    }
+    let action_problem = action_error(request.action_name)
+    if !action_problem.is_empty() { problems.push(action_problem) }
+    let resource_tenant_problem = tenant_id_error(request.resource_snapshot.tenant)
+    if !resource_tenant_problem.is_empty() {
+        problems.push("resource ${resource_tenant_problem}")
+    }
+    let resource_problem = resource_error(request.resource_snapshot.resource_id)
+    if !resource_problem.is_empty() { problems.push(resource_problem) }
+    let subject_attrs_problem = source_attrs_error(
+        request.principal.subject_attrs, "subject.")
+    if !subject_attrs_problem.is_empty() { problems.push(subject_attrs_problem) }
+    let env_attrs_problem = source_attrs_error(
+        request.server_context.env_attrs, "env.")
+    if !env_attrs_problem.is_empty() { problems.push(env_attrs_problem) }
+    let resource_attrs_problem = source_attrs_error(
+        request.resource_snapshot.resource_attrs, "resource.")
+    if !resource_attrs_problem.is_empty() { problems.push(resource_attrs_problem) }
+    problems
+}
+
+fn denied_decision(p: Policy, request: Request, reason: str) -> Decision {
+    Decision {
+        effect: Effect.Deny,
+        reason: reason.clone(),
+        policy_name: p.name.clone(),
+        tenant_id: request.principal.tenant.clone(),
+        policy_tenant_id: p.tenant.clone(),
+        subject: request.principal.subject_id.clone(),
+        action: request.action_name.clone(),
+        resource: request.resource_snapshot.resource_id.clone(),
+        effective_roles: Vec.new<str>(),
+        matched_permits: Vec.new<str>(),
+        matched_denies: Vec.new<str>(),
+        obligations: Vec.new<Obligation>(),
+        trace: Vec.new<TraceEntry>(),
+    }
+}
+
 pub fn Policy.evaluate(p: Policy, request: Request) -> Decision {
-    let effective = p.effective_roles(request.roles)
+    // Fail closed before any rule runs: a malformed request, an
+    // invalid policy, or a tenant disagreement denies outright.
+    // Tenant-mismatch denials carry no trace and no effective
+    // roles, so one tenant learns nothing about another's policy.
+    let request_issues = request_problems(request)
+    if !request_issues.is_empty() {
+        return denied_decision(
+            p, request, "invalid request: ${std.text.join(request_issues, "; ")}")
+    }
+    let policy_issues = p.validate()
+    if !policy_issues.is_empty() {
+        return denied_decision(
+            p, request, "invalid policy: ${std.text.join(policy_issues, "; ")}")
+    }
+    if request.principal.tenant != p.tenant
+        || request.resource_snapshot.tenant != request.principal.tenant {
+        return denied_decision(p, request, "tenant mismatch; default deny")
+    }
+    let effective = p.effective_roles(request.principal.role_names)
+    let attrs = request.attrs()
     let trace = Vec.new<TraceEntry>()
     let permits = Vec.new<str>()
     let denies = Vec.new<str>()
+    let permit_rules = Vec.new<Rule>()
+    let deny_rules = Vec.new<Rule>()
     for rule in p.rules {
-        let entry = rule_trace(rule, request, effective)
+        let entry = rule_trace(rule, request, effective, attrs)
         if entry.applicable {
             if rule.effect is .Permit {
                 permits.push(rule.id.clone())
+                permit_rules.push(rule.clone())
             } else {
                 denies.push(rule.id.clone())
+                deny_rules.push(rule.clone())
             }
         }
         trace.push(entry)
@@ -563,11 +1040,11 @@ pub fn Policy.evaluate(p: Policy, request: Request) -> Decision {
     if !denies.is_empty() {
         effect = Effect.Deny
         reason = "deny rule matched; deny-overrides decides"
-        obligations = collect_obligations(p, denies)
+        obligations = collect_obligations(deny_rules)
     } else if !permits.is_empty() {
         effect = Effect.Permit
         reason = "permit rule matched and no deny rule matched"
-        obligations = collect_obligations(p, permits)
+        obligations = collect_obligations(permit_rules)
     } else {
         effect = Effect.Deny
         reason = "no rule matched; default deny"
@@ -576,9 +1053,11 @@ pub fn Policy.evaluate(p: Policy, request: Request) -> Decision {
         effect: effect,
         reason: reason,
         policy_name: p.name.clone(),
-        subject: request.subject.clone(),
-        action: request.action.clone(),
-        resource: request.resource.clone(),
+        tenant_id: request.principal.tenant.clone(),
+        policy_tenant_id: p.tenant.clone(),
+        subject: request.principal.subject_id.clone(),
+        action: request.action_name.clone(),
+        resource: request.resource_snapshot.resource_id.clone(),
         effective_roles: effective,
         matched_permits: permits,
         matched_denies: denies,
@@ -601,6 +1080,7 @@ pub fn Decision.explain(d: Decision) -> str {
     let out = ""
     out.push("decision: ${effect_name(d.effect)}\n")
     out.push("policy: ${d.policy_name}\n")
+    out.push("tenant: ${d.tenant_id} policy tenant: ${d.policy_tenant_id}\n")
     out.push("subject: ${d.subject} action: ${d.action} resource: ${d.resource}\n")
     out.push("effective roles: [${std.text.join(d.effective_roles, ", ")}]\n")
     out.push("reason: ${d.reason}\n")
@@ -635,13 +1115,59 @@ pub fn explain(d: Decision) -> str { d.explain() }
 
 // Structural checks a policy should pass before it is trusted.
 // Returns every problem found; an empty list means the policy is
-// well-formed. Evaluation itself never depends on this having run.
+// well-formed. Evaluate fails closed on any problem, so a policy
+// that does not validate permits nothing.
+fn role_selector_error(selector: str) -> str {
+    if selector == "*" { return "" }
+    role_error(selector)
+}
+
+fn action_selector_error(selector: str) -> str {
+    if selector == "*" { return "" }
+    if selector.ends_with(":*") {
+        let prefix = selector[0..selector.len() - 2]
+        if prefix.is_empty() { return "action selector :* has an empty prefix" }
+        if prefix.contains("*") { return "action selector ${selector} has a stray wildcard" }
+        return action_error(prefix)
+    }
+    if selector.contains("*") { return "action selector ${selector} has a stray wildcard" }
+    action_error(selector)
+}
+
+fn resource_selector_error(selector: str) -> str {
+    if selector == "*" { return "" }
+    if selector.ends_with("/*") {
+        let base = selector[0..selector.len() - 2]
+        if base.is_empty() { return "resource selector /* has an empty base" }
+        if base.contains("*") { return "resource selector ${selector} has a stray wildcard" }
+        return resource_error(base)
+    }
+    if selector.ends_with(":*") {
+        let base = selector[0..selector.len() - 2]
+        if base.is_empty() { return "resource selector :* has an empty base" }
+        if base.contains("*") { return "resource selector ${selector} has a stray wildcard" }
+        return resource_error(base)
+    }
+    if selector.contains("*") { return "resource selector ${selector} has a stray wildcard" }
+    resource_error(selector)
+}
+
 pub fn Policy.validate(p: Policy) -> Vec<str> {
     let problems = Vec.new<str>()
     if p.name.is_empty() { problems.push("policy name is empty") }
+    if has_control(p.name) {
+        problems.push("policy name contains control characters")
+    }
+    let tenant_problem = tenant_id_error(p.tenant)
+    if !tenant_problem.is_empty() {
+        problems.push("policy ${tenant_problem}")
+    }
     let ids = Vec.new<str>()
     for rule in p.rules {
         if rule.id.is_empty() { problems.push("a rule has an empty id") }
+        if has_control(rule.id) || rule.id.contains(" ") {
+            problems.push("rule id ${rule.id} contains whitespace or control characters")
+        }
         if ids.contains(rule.id) {
             problems.push("duplicate rule id: ${rule.id}")
         } else {
@@ -650,26 +1176,50 @@ pub fn Policy.validate(p: Policy) -> Vec<str> {
         if rule.roles.is_empty() {
             problems.push("rule ${rule.id} has an empty role selector")
         }
+        for selector in rule.roles {
+            let problem = role_selector_error(selector)
+            if !problem.is_empty() {
+                problems.push("rule ${rule.id} role selector: ${problem}")
+            }
+        }
         if rule.actions.is_empty() {
             problems.push("rule ${rule.id} has an empty action selector")
+        }
+        for selector in rule.actions {
+            let problem = action_selector_error(selector)
+            if !problem.is_empty() {
+                problems.push("rule ${rule.id} action selector: ${problem}")
+            }
         }
         if rule.resources.is_empty() {
             problems.push("rule ${rule.id} has an empty resource selector")
         }
+        for selector in rule.resources {
+            let problem = resource_selector_error(selector)
+            if !problem.is_empty() {
+                problems.push("rule ${rule.id} resource selector: ${problem}")
+            }
+        }
         for c in rule.conditions {
-            if c.attr.is_empty() {
-                problems.push("rule ${rule.id} has a condition with an empty attribute")
+            let problem = attr_key_error(c.attr)
+            if !problem.is_empty() {
+                problems.push("rule ${rule.id} condition: ${problem}")
             }
         }
         for o in rule.obligations {
             if o.kind.is_empty() {
                 problems.push("rule ${rule.id} has an obligation with an empty kind")
             }
+            if has_control(o.kind) || has_control(o.detail) {
+                problems.push("rule ${rule.id} has an obligation with control characters")
+            }
         }
     }
     for e in p.role_edges {
-        if e.role.is_empty() || e.inherits.is_empty() {
-            problems.push("a role inheritance edge has an empty role")
+        let role_problem = role_error(e.role)
+        let parent_problem = role_error(e.inherits)
+        if !role_problem.is_empty() || !parent_problem.is_empty() {
+            problems.push("a role inheritance edge has an invalid role")
         }
         if e.role == e.inherits {
             problems.push("role ${e.role} inherits from itself")
@@ -728,7 +1278,7 @@ fn json_value(value: AttrValue) -> str {
 }
 
 pub fn policy_to_json(p: Policy) -> str {
-    let out = "{\"name\":${json_escape(p.name)},\"roles\":{"
+    let out = "{\"name\":${json_escape(p.name)},\"tenant_id\":${json_escape(p.tenant)},\"roles\":{"
     let children = Vec.new<str>()
     for e in p.role_edges {
         if !children.contains(e.role) { children.push(e.role.clone()) }
@@ -781,11 +1331,30 @@ fn node_keys(node: std.json.DocNode) -> Vec<str> {
     keys
 }
 
+// Unknown keys and duplicate keys are both errors: a duplicated
+// "effect" or "tenant_id" is ambiguous across parsers and must
+// never be resolved by first-wins or last-wins.
 fn unknown_key(node: std.json.DocNode, allowed: Vec<str>, context: str) -> str {
+    let seen = Vec.new<str>()
     for key in node_keys(node) {
+        if seen.contains(key) {
+            return "${context} has a duplicate key: ${key}"
+        }
+        seen.push(key.clone())
         if !allowed.contains(key) {
             return "${context} has an unknown key: ${key}"
         }
+    }
+    ""
+}
+
+fn duplicate_key(node: std.json.DocNode, context: str) -> str {
+    let seen = Vec.new<str>()
+    for key in node_keys(node) {
+        if seen.contains(key) {
+            return "${context} has a duplicate key: ${key}"
+        }
+        seen.push(key.clone())
     }
     ""
 }
@@ -997,13 +1566,14 @@ fn parse_rule(node: std.json.DocNode) -> Result<Rule, str> {
     .Ok(rule)
 }
 
-// Parse a policy document. Strict by design: unknown keys, wrong
-// types, unknown effects or operators, duplicate rule ids, and empty
-// selectors are all errors, never silent defaults. A policy that
-// loads is a policy that validates.
+// Parse a policy document. Strict by design: unknown or duplicate
+// keys, wrong types, unknown effects or operators, duplicate rule
+// ids, empty selectors, and a missing or malformed tenant_id are
+// all errors, never silent defaults. A policy that loads is a
+// policy that validates.
 //
 // {
-//   "name": "docs",
+//   "name": "docs", "tenant_id": "tenant-a",
 //   "roles": { "admin": ["editor"], "editor": ["viewer"] },
 //   "rules": [
 //     { "id": "editor-read", "effect": "permit", "roles": ["editor"],
@@ -1022,6 +1592,7 @@ pub fn parse_policy_json(text: str) -> Result<Policy, str> {
     if !root.is_object() { return .Err("policy json root must be an object") }
     let allowed = Vec.new<str>()
     allowed.push("name")
+    allowed.push("tenant_id")
     allowed.push("roles")
     allowed.push("rules")
     let bad = unknown_key(root, allowed, "policy")
@@ -1034,12 +1605,26 @@ pub fn parse_policy_json(text: str) -> Result<Policy, str> {
     if name is .None || (name ?? "").is_empty() {
         return .Err("policy needs a non-empty string name")
     }
-    let policy = Policy.new(name ?? "")
+    let tenant_node = root.get("tenant_id")
+    let tenant_id: Option<str> = match tenant_node {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    if tenant_id is .None {
+        return .Err("policy needs a string tenant_id")
+    }
+    let tenant_problem = tenant_id_error(tenant_id ?? "")
+    if !tenant_problem.is_empty() {
+        return .Err("policy ${tenant_problem}")
+    }
+    let policy = Policy.new(name ?? "", tenant_id ?? "")
     let roles_node = root.get("roles")
     if roles_node is .Some(roles) {
         if !roles.is_object() {
             return .Err("roles must be an object mapping a role to inherited roles")
         }
+        let roles_bad = duplicate_key(roles, "roles")
+        if !roles_bad.is_empty() { return .Err(roles_bad) }
         for role in node_keys(roles) {
             let parents_node = roles.get(role)
             let parents = node_str_array(
