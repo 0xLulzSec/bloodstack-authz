@@ -5,16 +5,37 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-- Audit fix AUTHZ-01..05 (2026-12-31): `docs/*`/`doc:*` selectors
-  now match their named root; action selectors accept `/*` (as
-  `pattern_match` already implemented) while role selectors stay
-  exact-or-`*` (`admin:*` refused); resource ids refuse `?`/`#`
-  delimiters; `json_escape` escapes DEL; validate/request checks
-  no longer scan oversized names/role lists past their caps; the
-  example fails closed on builder refusal instead of falling back
-  to struct literals; CI pins `actions/checkout` by commit SHA
-  and installs the checksum-verified Blood 0.0.28 release asset.
-  Regression tests `AUTHZ-01`..`AUTHZ-04` pin each ticket.
+### Added
+
+- Durable single-use permits: DurablePermitStore wraps the
+  spent-request record with a monotonic generation and a
+  signed canonical snapshot (export_snapshot / import_snapshot)
+  plus claim_signed_permit_durable, so a permit claimed before
+  a restart is still spent after it, a rolled-back pre-claim
+  snapshot is refused by generation floor, and two replicas
+  racing the same permit produce exactly one compare-and-swap
+  winner. Tampered, truncated, wrong-key, and clock-rolled-back
+  snapshots restore nothing (fail-closed).
+- PolicyStore: real policy storage with monotonic-version
+  install (same-version rebinding and rollback refused),
+  signed policy documents (sign_policy /
+  install_signed_policy), and signed generation-monotonic
+  store snapshots for restart-safe restore.
+- Branch integration repair: restored the r7-r9 hardening tree
+  that an older snapshot had overwritten on hardening/qc-pass
+  (15 tests and the alias/provenance guards), re-applied the
+  AUTHZ-01..04 hardening on top (pattern-root coverage, /* action
+  selectors, query/fragment resource delimiters, DEL escaping
+  in JSON), and merged main (Blood 0.0.29 pin, checksum-verified
+  CI with pinned checkout).
+
+## [0.2.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.2.0] - 2027-01-01
 
 - Audit verification (2026-12-31 report): `exists` with a value
   (`"value": false` in JSON or a hand-built non-true value) and
@@ -25,6 +46,85 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   test (no mid-character slicing).
 
 ### Added
+
+- Differential hardening round 9 (authz differential): a
+  reserved condition that can never hold in its rule's
+  selector context is invalid policy, extending round 8's
+  domain check — a deny on `docs/*` armed with
+  `eq(resource.id, "billing/...")` (or a disjoint
+  prefix/in-set), an exact-selector rule whose
+  `ne`/`substring`/`prefix` condition excludes the one
+  resource it admits, and `eq(subject.roles, {admin})`
+  under a `viewer` role selector were silently dead guards;
+  conditions that can hold there and type-mismatched values
+  (deny fails closed at runtime) stay valid. Subject, role,
+  action, resource, and request ids, policy names, and rule
+  ids refuse Cyrillic/Greek Latin-lookalike letters and
+  decomposed spellings (NFD combining marks, Hangul jamo,
+  variation selectors, Ohm/Angstrom/Kelvin signs) that a
+  reader or normalising downstream folds onto the
+  Latin/NFC identifier a deny selector names; precomposed
+  accents, CJK, and non-lookalike Cyrillic/Greek still load
+  (a named confusable set, not a whole-script ban or a full
+  UTS #39 skeleton). The mass-assignment spellings of the
+  reserved keys (`subject.tenant_id`, `subject.role`,
+  `subject.is_admin`, `resource.tenant_id`, `env.role`, and
+  separator variants such as `tenant-id`/`tenant.id`) are
+  refused by the builders, dropped by
+  `Request.attrs()`/`get_attr`, and invalid as condition
+  attributes, while `subject.tenant_name`,
+  `subject.role_title`, and `resource.owner_id` still load.
+  Cross-source duplicate attributes were probed and already
+  refused/dropped (a misplaced copy never outranks or
+  rescues the owning source); a regression test pins it.
+  Five named negative tests pin each refusal (126 -> 131).
+
+- Differential hardening round 8 (authz differential):
+  `Request.attrs()`/`get_attr` now drop every provenance
+  violation smuggled into a hand-built source list, not only
+  reserved keys — a misplaced-namespace attribute (an
+  `env.mfa` planted in the subject list), a duplicated key
+  (neither copy is reported), a malformed key, an oversized
+  value, or an oversized source list is never reported ahead
+  of the owning source's value, matching evaluate's denial.
+  A condition on any reserved key that can never hold for
+  its known domain is invalid policy, extending the round-7
+  tenant check: `contains(subject.roles, "*")` (or any
+  invalid role, or an eq role set no valid effective set can
+  equal), `eq(resource.id, traversal)`, `eq(subject.id, "")`,
+  an in-set with no valid candidate, and prefix/substring
+  needles carrying characters no valid identifier carries
+  are refused instead of silently dead denies; conditions
+  that can hold (including a `".."` substring inside one
+  segment) and type-mismatched values (deny fails closed at
+  runtime) stay valid. Subject, role, action, resource, and
+  request ids refuse fullwidth compatibility forms and
+  percent-encoded bytes (`%XX`, not only encoded
+  separator/dot), which a normalising downstream folds onto
+  the ASCII identifier a deny selector names; ordinary
+  non-ASCII text and a bare percent sign still load. Three
+  named negative tests pin each refusal (123 -> 126).
+
+- Differential hardening round 7 (tenant/provenance/replay
+  follow-up): policy identity (name, version, fingerprint) is
+  now redacted on every denial path when the tenants disagree,
+  not only the tenant-mismatch branch, so a foreign tenant
+  sending a malformed action or binding learns nothing about
+  the policy; `Decision.is_current_for` (and therefore the
+  unsigned `is_permit_for`/`is_permit_bound` gates) refuses a
+  decision whose own tenant differs from the policy tenant it
+  names; a half-timed decision (expiry cleared) is no longer a
+  plain `is_permit()`, and a validity window past
+  `max_decision_ttl_seconds()` is never fresh; tenant ids must
+  end alphanumeric (trailing dot/dash/underscore aliasing);
+  resource ids and selectors refuse unicode separator/dot
+  lookalikes a normalising downstream collapses into traversal;
+  `Request.attrs()`/`get_attr` drop reserved keys smuggled into
+  hand-built source lists instead of reporting them ahead of
+  the engine-injected values; and a condition on the reserved
+  tenant keys that can never hold for the policy's tenant is
+  invalid policy instead of a silently dead deny. Seven named
+  negative tests pin each refusal (116 -> 123).
 
 - Differential hardening round 7: a refused duplicate claim
   on `SpentRequestStore` now raises the monotonic time floor
@@ -251,6 +351,22 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
+
+### Honest limits
+
+- The engine decides; the caller gathers. It authenticates
+  nobody and fetches no attributes: authentication, attribute
+  collection from trusted sources, policy storage/distribution,
+  and obligation discharge are the application's. Blood 0.0.28
+  does not enforce field privacy across packages, so private
+  builder/decision fields are API discipline, not a barrier —
+  never deserialise an unsigned decision from untrusted input
+  and act on it. Expiry trusts the caller-supplied clock, and a
+  signed permit is not single-use without the spent-request
+  claim in one authoritative store. Nothing here is audited or
+  certified.
+
+Tested with Blood toolchain 0.0.28.
 
 ## [0.1.0] - 2026-12-31
 

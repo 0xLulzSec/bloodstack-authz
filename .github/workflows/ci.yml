@@ -12,13 +12,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Install Blood 0.0.28 (pinned, checksum-verified)
+      - name: Install Blood 0.0.29 (pinned, checksum-verified)
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
-          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood.tar.gz" | sha256sum --check --strict -
-          mkdir -p /tmp/blood && tar -xzf /tmp/blood.tar.gz -C /tmp/blood
-          echo "/tmp/blood" >> "$GITHUB_PATH"
+          asset="blood-0.0.29-linux-x86_64.tar.gz"
+          curl -fsSL -o "/tmp/$asset" "https://github.com/anomalyco/blood/releases/download/v0.0.29/$asset"
+          echo "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083  /tmp/$asset" | sha256sum --check --strict -
+          mkdir -p /tmp/blood-0.0.29
+          tar -xzf "/tmp/$asset" -C /tmp/blood-0.0.29
+          blood_bin="$(find /tmp/blood-0.0.29 -type f -name blood | head -n 1)"
+          test -n "$blood_bin"
+          chmod +x "$blood_bin"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
       - name: Check
         run: blood check .
       - name: Test

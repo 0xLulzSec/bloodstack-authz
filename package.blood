@@ -1,7 +1,7 @@
 /// Formal authorization policy engine in pure Blood: RBAC with role inheritance, ABAC attribute conditions, deny-overrides combining, obligations, and explainable decisions with a per-rule trace.
 Package {
     name: "bloodstack_authz"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     deps: []
 }
